@@ -1,0 +1,9 @@
+[package]
+name = "mavscope"
+version = "0.1.0"
+edition = "2021"
+description = "MAVLink telemetry decoder and terminal ground station"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+
+[dependencies]

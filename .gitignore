@@ -1,0 +1,13 @@
+# Rust build output
+/target/
+
+# Runtime artefacts: decoded telemetry logs and crash dumps
+/logs/
+*.jsonl
+
+# Editor and OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
