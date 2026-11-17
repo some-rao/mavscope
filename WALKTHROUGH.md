@@ -538,3 +538,10 @@ byte-level decoder in `src/frames.rs` for `HEARTBEAT` (id 0) and `GPS_RAW_INT`
 (id 24): read each field at its documented offset, apply the scale factors by
 hand, and prove it agrees with the crate. Byte-vector fixtures come from real
 captures, so the two independent decoders can be compared on the same bytes.
+
+**Phase 4 - Tauri 2.0 desktop dashboard.** At the owner's request this replaces
+the originally briefed ratatui dashboard. The window lives in `src-tauri/` and
+depends on the `mavscope` library by path, so there is still exactly one decoder:
+the receive loop runs in-process and pushes `Session` snapshots to the webview as
+events. The Phase 2 text snapshot stays as the headless mode and is not deleted.
+This phase is the first one that needs a Node.js toolchain.

@@ -3,9 +3,10 @@
 A MAVLink telemetry decoder and terminal ground station, written in Rust.
 
 MavScope receives the MAVLink v2 telemetry stream that an ArduPilot drone emits,
-decodes it, and renders the vehicle's live flight state in a terminal dashboard.
-It also logs every decoded message to disk and can replay a recording back
-through the same code path.
+decodes it, and renders the vehicle's live flight state in a desktop dashboard
+(Tauri 2.0), with a plain-text terminal snapshot for headless use. It also logs
+every decoded message to disk and can replay a recording back through the same
+code path.
 
 It is built to be read as well as run: the wire format is hand-parsed and
 documented byte by byte, so the protocol knowledge is visible in the code rather
@@ -30,7 +31,7 @@ this project, with a one-week plan and the vocabulary an interviewer will use.
 | Receive MAVLink over UDP, count packets and CRC errors | 1 | done |
 | Decode the core telemetry message set into live state | 2 | done |
 | Hand-rolled frame parser (magic, CRC-16/MCRF4XX, CRC extra) | 3 | next |
-| Terminal dashboard with attitude indicator and link stats | 4 | |
+| Desktop dashboard (Tauri 2.0) with attitude indicator and link stats | 4 | |
 | JSONL logging and timed replay | 5 | |
 | Alerts and geofence warnings | 6 (stretch) | |
 
@@ -43,6 +44,9 @@ this project, with a one-week plan and the vocabulary an interviewer will use.
   - ArduPilot SITL (Software In The Loop) — preferred, see below, or
   - the built-in mock sender — available from Phase 1 and enough for the whole
     of Phases 1-5
+- For the desktop dashboard only (Phase 4): **Node.js 18+** and the **WebView2
+  runtime** (preinstalled on Windows 11). The CLI and the text snapshot need
+  neither.
 
 Nothing else. There is no database, no external service, no hardware.
 
@@ -268,7 +272,7 @@ mavscope/
     messages.rs    payload decoding into flight state    (Phase 2, done)
     state.rs       LinkStats and TelemetryState          (Phase 1-2, done)
     log.rs         JSONL write and replay               (Phase 5)
-    ui.rs          ratatui dashboard                    (Phase 4)
+  src-tauri/       Tauri 2.0 desktop app                (Phase 4)
   tests/
     live_capture.rs  mock sender -> real receiver, over a real socket
   AGENTS.md        condensed brief for future sessions

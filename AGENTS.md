@@ -7,8 +7,9 @@ runs and explains.
 ## Project
 
 A Rust ground station for MAVLink v2 telemetry from an ArduPilot SITL drone:
-decode frames, show live flight state in a terminal dashboard, log and replay.
-Binary crate `mavscope`, Rust edition 2021, stable toolchain, `tokio` for async.
+decode frames, show live flight state in a desktop window (Tauri 2.0) or as a
+plain-text terminal snapshot, log and replay. Library + binary crate `mavscope`,
+Rust edition 2021, stable toolchain, `tokio` for async.
 
 ## Non-negotiable rules
 
@@ -46,7 +47,7 @@ Binary crate `mavscope`, Rust edition 2021, stable toolchain, `tokio` for async.
 | `src/messages.rs` | Payload decoding into `TelemetryState` | 2 |
 | `src/state.rs` | `TelemetryState`, per-type counters, link stats, `Session` | 2 |
 | `src/log.rs` | JSONL logging and replay reading | 5 |
-| `src/ui.rs` | `ratatui` + `crossterm` dashboard | 4 |
+| `src-tauri/` | Tauri 2.0 desktop app: window, commands, event push | 4 |
 | `tests/` | Parser vectors from real captures; end-to-end mock run | 3+ |
 
 ## Phases
@@ -58,8 +59,9 @@ Binary crate `mavscope`, Rust edition 2021, stable toolchain, `tokio` for async.
   text snapshot, `--snapshot` mode. **Done.**
 - **3 Hand-rolled parser** - byte-level v2 parser, CRC-16/MCRF4XX with CRC extra,
   `HEARTBEAT` and `GPS_RAW_INT` decoded manually, byte-vector fixtures.
-- **4 TUI dashboard** - ~5 Hz refresh, artificial horizon, `q` quits, `--` for
-  missing data.
+- **4 Tauri desktop dashboard** - Tauri 2.0 window, artificial horizon, `--` for
+  missing data, live values pushed from the receive loop. The Phase 2 text
+  snapshot stays as the headless mode.
 - **5 Logging + replay** - JSONL with wall-clock stamps, replay at original rate
   with `--speed Nx`.
 - **6 Stretch** - low battery, GPS loss, link silence, geofence radius.
@@ -94,6 +96,13 @@ Recorded so future sessions do not "fix" them by accident:
   interpreted (the crate is strict about enum values). Such a frame is still a
   frame, so `accounted_for()` deliberately omits `decode_errors` and the
   datagram reconciliation invariant from Phase 1 still holds.
+- **Phase 4 frontend is Tauri 2.0, not `ratatui`.** Changed at the owner's
+  explicit request on 2026-11-17. Consequences to preserve: decoding stays in the
+  library and the UI only consumes `Session`/`TelemetryState`; the Phase 2 text
+  snapshot remains the headless mode and is not deleted; `src/ui.rs` and
+  `ratatui`/`crossterm` are no longer planned. The Tauri app lives in
+  `src-tauri/` and depends on the `mavscope` library by path, so there is still
+  one decoder, not two.
 - **The mock sender carries real values and is deterministic.** Its flight
   profile is a pure function of the lap number: lap zero is exactly the
   documented constants (so tests can assert them), later laps bank and climb (so
@@ -120,7 +129,18 @@ Planned, not yet approved:
 | Crate | Purpose | Phase |
 | --- | --- | --- |
 | `serde`, `serde_json` | JSONL logging | 5 |
-| `ratatui`, `crossterm` | terminal dashboard | 4 |
+
+Approved by the owner for Phase 4, **not yet added**:
+
+| Dependency | Purpose |
+| --- | --- |
+| `tauri` 2, `tauri-build` 2 | desktop shell, IPC commands, event push |
+| `@tauri-apps/cli`, `@tauri-apps/api` (npm) | build tooling and frontend bindings |
+| WebView2 runtime | system webview on Windows (preinstalled on Windows 11) |
+
+The Tauri decision implies a Node.js toolchain for the frontend build. Nothing in
+this table may be installed before Phase 4 begins; Phase 3 needs no new
+dependency.
 
 Protocol constants (message IDs, payload lengths, `crc_extra` values) were read
 from the official generated MAVLink C headers in `mavlink/c_library_v2`, not
