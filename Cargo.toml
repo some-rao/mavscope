@@ -6,4 +6,18 @@ description = "MAVLink telemetry decoder and terminal ground station"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 
+[lib]
+name = "mavscope"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mavscope"
+path = "src/main.rs"
+
 [dependencies]
+# Command-line parsing: the `live`, `mock` and (later) `replay` subcommands.
+clap = { version = "4", features = ["derive"] }
+
+# Async runtime: non-blocking UDP receive, timers, and Ctrl-C handling.
+# Only the features actually used are enabled.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }

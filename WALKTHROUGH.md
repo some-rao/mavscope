@@ -156,13 +156,197 @@ rewrite.)
 
 ---
 
+---
+
+## Phase 1 - UDP listener and raw frames
+
+### What was built and why
+
+The receiver now actually receives. Five things landed:
+
+1. **A CLI** (`clap`) with two working modes: `live` and `mock`. Both take
+   `--port` (default 14550).
+2. **A UDP receive loop** (`tokio`) that binds `127.0.0.1:14550`, reads
+   datagrams, and stops cleanly on Ctrl-C.
+3. **A MAVLink v2 frame parser** (`src/frames.rs`) that validates the frame
+   envelope and the checksum. This is the interview centrepiece, so it is
+   documented byte by byte at the top of the file.
+4. **Counters** (`src/state.rs`) for datagrams, good frames, checksum errors,
+   unknown message IDs, bad magic, v1 framing, and truncation.
+5. **A mock sender** (`mavscope mock`) that emits valid frames, so nothing
+   depends on SITL being installed.
+
+A design decision worth understanding: the crate is now **both a library and a
+binary**. The binary (`main.rs`) is thin - it parses arguments and calls the
+library. The library holds all the logic. This is not decoration: Rust
+integration tests can only link against a library, so without the split there
+could be no end-to-end test of "sender feeds receiver". That is exactly the test
+the phase requires.
+
+### Key concepts
+
+**Why there is no TCP here.** Telemetry is a stream where the newest value
+matters and older values are already stale. If a packet is lost, the right
+response is to use the next one, not to stall the feed waiting for a
+retransmission. UDP behaves that way; TCP would trade latency for completeness
+and let one lost packet freeze the display.
+
+**Why the listener binds `127.0.0.1` and not `0.0.0.0`.** MAVLink has no
+authentication. Anything that can reach the port can inject believable
+telemetry. Binding to loopback means only programs on this machine can talk to
+the decoder - the secure default. Opening it to the network would need an
+explicit flag and a deliberate decision, not an accident.
+
+**The frame layout.** A MAVLink v2 frame is: magic `0xFD`, payload length, two
+flag bytes, sequence, system ID, component ID, a **24-bit little-endian message
+ID**, the payload, and a 2-byte checksum. Three details matter:
+
+- The magic byte is **not** covered by the checksum. The checksum starts at the
+  length byte (offset 1).
+- The message ID is **three bytes, least significant first**. MAVLink v1 used a
+  single byte, which is why v1 and v2 parsers are genuinely different code.
+- A 13-byte signature may follow the checksum when `incompat_flags & 0x01` is
+  set. This build recognises it and reports the frame as `signed`, but does not
+  yet verify the signature.
+
+**How the checksum works.** MAVLink uses CRC-16/MCRF4XX: polynomial `0x1021`,
+initial value `0xFFFF`, reflected input and output, no final XOR. Three things
+make it more than a textbook CRC:
+
+1. It runs over the length byte **through the end of the payload** - not over
+   the magic byte, and not over the checksum itself.
+2. A final **CRC extra** byte, published per message type, is fed through the
+   same accumulator after the payload. Its job is to catch the failure mode
+   where two different message layouts happen to produce a valid checksum over
+   the same bytes - i.e. a protocol mismatch that a plain CRC would miss.
+3. The message ID participates through that CRC extra, which is why a parser
+   cannot verify a checksum without knowing the message type.
+
+That last point has a real consequence: for a message ID with no known CRC
+extra, the checksum **cannot** be verified. This build reports those as
+`unknown message id (checksum not verified)` and counts them separately. It
+never presents them as good data. A ground station should tolerate unknown
+messages, but it must not pretend they are validated.
+
+**Why the CRC test is trustworthy.** The unit test does not check the CRC
+against itself. It checks the published catalogue value: CRC-16/MCRF4XX over the
+ASCII string `123456789` must equal `0x6F91`. If that passes, the arithmetic
+agrees with every conforming implementation, including ArduPilot's. The
+HEARTBEAT fixture (`crc=0x842D`) was then generated from that anchored
+implementation, so it is a real cross-check rather than a snapshot of a bug.
+
+**Why a mock sender is not cheating.** It provably cannot be an independent
+proof of protocol conformance - it uses the same `frames` module the receiver
+parses with, so a shared misunderstanding would cancel out. What it *does* do is
+guarantee development is never blocked on SITL, and it makes tests assert exact
+numbers. Protocol conformance is proven separately, by talking to real ArduPilot
+SITL. The values in the code are not guesses either: message IDs, payload
+lengths and CRC extras were read from the official generated MAVLink C headers,
+not from memory.
+
+**Why one counter per outcome.** `LinkStats::accounted_for()` must equal the
+datagram count. Every failure mode increments exactly one bucket. That property
+is what makes the counters meaningful in a demo: if 500 datagrams arrive, the
+buckets must add to 500. No packet can vanish into an unclassified void.
+
+**Why parsing stops at the first bad frame in a datagram.** After a corrupt
+frame you do not know where the next one begins, so continuing would be
+guessing. A byte-scanner that hunts for the next `0xFD` is a legitimate later
+refinement; inventing one now would be code that looks clever but is untested.
+
+### How to run and demo it
+
+Terminal 1 - the listener:
+
+```powershell
+cargo run --release -- live
+```
+
+Terminal 2 - the stand-in drone:
+
+```powershell
+cargo run --release -- mock --frames 12 --rate 2
+```
+
+You should see twelve one-line summaries, then a summary block where
+`datagrams received` and `frames decoded` both read 12 and every error counter
+reads 0.
+
+Add `--hexdump` to the listener to see the raw bytes:
+
+```powershell
+cargo run --release -- live --hexdump
+```
+
+The 60-second demo script: start `live --hexdump`, start
+`mock --frames 7 --rate 1`, and narrate the hex dump while it arrives - point at
+byte 0 (`FD`, the magic), byte 1 (`09`, nine payload bytes), bytes 7-9 (the
+24-bit message ID, `00 00 00` for HEARTBEAT), the payload, and the final two
+checksum bytes. Then press Ctrl-C and show that the counters reconcile.
+
+If you have Docker running, swap the mock for real SITL (`README.md` has the
+commands) and the same line format appears, with real flight values.
+
+To prove corruption is handled rather than fatal, the test suite does it:
+
+```powershell
+cargo test
+```
+
+`corruption_over_the_wire_is_counted_not_panicked` sends one good and one
+corrupted frame and asserts exactly one checksum error - the program does not
+crash, and the bad frame is not counted as good.
+
+### Likely interview questions
+
+**1. Walk me through a MAVLink frame.**
+Magic `0xFD`, payload length, incompat flags, compat flags, sequence, system ID,
+component ID, 24-bit little-endian message ID, payload, then a 2-byte
+CRC-16/MCRF4XX checksum, and optionally a 13-byte signature. The checksum covers
+from the length byte to the end of the payload plus a per-message CRC extra byte;
+the magic byte is excluded.
+
+**2. Why does the checksum need a per-message constant?**
+Because a CRC only proves the bytes were not corrupted - it cannot detect that
+sender and receiver disagree about what those bytes mean. The CRC extra is
+derived from the message's field layout, so a layout mismatch fails the
+checksum. It turns a silent misinterpretation into a visible error.
+
+**3. What happens when you receive a message type you do not know?**
+The frame is structurally valid, but the checksum cannot be verified without
+that message's CRC extra. This decoder counts it as `unknown message id`, prints
+it as unverified, and never reports it as good data. That is deliberate: accepting
+unverified bytes as telemetry is how you get a dashboard showing confident
+nonsense.
+
+**4. Why is the payload opaque in this phase?**
+Because the envelope is identical for every message type, while each payload
+layout is different. Separating them means the framing code is written and tested
+once, and payload decoding (Phase 3) can be added per message without touching
+the transport. It also keeps each commit small enough to review.
+
+**5. Why UDP, and what breaks because of it?**
+UDP is correct for live telemetry: stale data is worthless, so dropping a packet
+beats delaying the stream. What breaks is delivery guarantees - packets can be
+lost, duplicated or reordered. That is why the sequence byte exists: it lets a
+consumer detect loss, and it is the hook for the "link quality" number the
+dashboard will show later.
+
+**6. Why does the program stop parsing a datagram after a bad frame?**
+Because a corrupt frame gives no reliable information about where the next frame
+starts. Continuing would mean guessing a boundary and possibly reporting garbage
+as telemetry. Stopping and counting is honest; a proper byte-level
+resynchroniser is a separate, testable feature.
+
+---
+
 ## What comes next
 
-**Phase 1 - UDP listener and raw frames.** Bind `127.0.0.1:14550`, receive
-packets, print a one-line summary per packet (length, message ID, sequence
-number), count packets and CRC errors, add a `--hexdump` mode, and build the mock
-sender so the phase is testable without SITL.
+**Phase 2 - decode core messages.** Add the `mavlink` crate, decode
+`HEARTBEAT`, `SYS_STATUS`, `GPS_RAW_INT`, `ATTITUDE`, `GLOBAL_POSITION_INT`,
+`VFR_HUD` and `BATTERY_STATUS` into a shared `TelemetryState`, and add a
+one-second text snapshot showing mode, armed state, GPS fix, attitude and
+battery. The mock sender starts carrying real values instead of zeros, so the
+snapshot can be asserted exactly.
 
-This is where the first dependency request arrives: `tokio` for the async receive
-loop and `clap` for the command line - both to be approved by the owner before
-use.
+That phase needs one new dependency: `mavlink`. Nothing else.

@@ -51,9 +51,9 @@ Binary crate `mavscope`, Rust edition 2021, stable toolchain, `tokio` for async.
 
 ## Phases
 
-- **0 Scaffold** - crate, `.gitignore`, README, AGENTS.md, version banner. Done.
+- **0 Scaffold** - crate, `.gitignore`, README, AGENTS.md, version banner. **Done.**
 - **1 UDP listener + raw frames** - bind 14550, per-packet summary, `--hexdump`,
-  packet and CRC-error counters, mock sender.
+  packet and CRC-error counters, mock sender. **Done.**
 - **2 Decode core messages** - `mavlink` crate into `TelemetryState`, one-second
   text snapshot.
 - **3 Hand-rolled parser** - byte-level v2 parser, CRC-16/MCRF4XX with CRC extra,
@@ -64,20 +64,45 @@ Binary crate `mavscope`, Rust edition 2021, stable toolchain, `tokio` for async.
   with `--speed Nx`.
 - **6 Stretch** - low battery, GPS loss, link silence, geofence radius.
 
+### Deliberate deviations from the original brief
+
+Recorded so future sessions do not "fix" them by accident:
+
+- **`src/lib.rs` exists alongside `src/main.rs`.** Integration tests in `tests/`
+  can only link a library, not a binary. Without the lib target there is no
+  end-to-end test of sender-feeds-receiver, which Phase 1 explicitly requires.
+- **The frame envelope parser landed in Phase 1, not Phase 3.** Phase 1 cannot
+  report a message ID or count checksum errors without it. Phase 3 extends it
+  with payload decoding rather than writing it from scratch.
+- **`replay` is not registered in the CLI yet.** It is Phase 5. Adding a
+  subcommand that errors out would be a stub, which rule 2 forbids.
+- **`--max-frames` / `--max-datagrams` added.** Bounds make scripted capture and
+  deterministic tests possible; without them a corruption test would have to
+  wait on a timeout.
+
 ## Dependencies
 
-Phase 0 uses none. Proposed set, awaiting owner approval:
+In use (approved by the owner):
+
+| Crate | Version | Purpose | Phase |
+| --- | --- | --- | --- |
+| `clap` (derive) | 4.6 | CLI parsing | 1 |
+| `tokio` | 1.54 | async UDP receive, timers, Ctrl-C | 1 |
+
+Tokio features are limited to `rt-multi-thread`, `macros`, `net`, `time`,
+`signal`. Add nothing outside this table without asking the owner first.
+
+Planned, not yet approved:
 
 | Crate | Purpose | Phase |
 | --- | --- | --- |
-| `clap` (derive) | CLI parsing | 1 |
-| `tokio` | async UDP receive loop | 1 |
 | `mavlink` | official dialect definitions and decoding | 2 |
-| `serde`, `serde_json` | JSONL logging | 3-5 |
+| `serde`, `serde_json` | JSONL logging | 5 |
 | `ratatui`, `crossterm` | terminal dashboard | 4 |
-| `anyhow` or `thiserror` | error context | 1 |
 
-Add nothing outside this table without asking first.
+Protocol constants (message IDs, payload lengths, `crc_extra` values) were read
+from the official generated MAVLink C headers in `mavlink/c_library_v2`, not
+recalled from memory. If a value is ever added, cite the same source.
 
 ## Environment notes
 
@@ -85,8 +110,15 @@ Add nothing outside this table without asking first.
   installed but daemon stopped, `pymavlink` absent.
 - Because of that, Phases 1-5 are developed against the mock sender; SITL is
   verified opportunistically and any gap is reported, not papered over.
+- **SITL remains unverified as of Phase 1.** The Docker daemon is not running on
+  this machine, so `README.md` marks the SITL commands as documented-but-untested.
+  Do not present them as verified until a real session against `sim_vehicle.py`
+  has happened.
 - Windows has no `--network host` for Docker, so SITL ports must be published
   with `-p 14550:14550/udp`.
+- Raw `raw.githubusercontent.com` fetches via Python's `urllib` return 404 in
+  this environment, while PowerShell `Invoke-WebRequest` succeeds. Use
+  `Invoke-WebRequest` for one-off source lookups.
 
 ## Verification command
 

@@ -11,22 +11,26 @@ It is built to be read as well as run: the wire format is hand-parsed and
 documented byte by byte, so the protocol knowledge is visible in the code rather
 than hidden inside a library.
 
-**Status: Phase 0 of 6 (scaffold).** The binary currently prints its version.
-Each phase is delivered and reviewed separately; see `WALKTHROUGH.md` for what
-each phase contains and how to explain it.
+**Status: Phase 1 of 6 (UDP listener and raw frame parsing).** The decoder
+receives MAVLink v2 frames over UDP, validates them, and reports them; payload
+decoding is Phase 3. Each phase is delivered and reviewed separately; see
+`WALKTHROUGH.md` for what each phase contains and how to explain it.
+
+**New to drones?** Read `LEARNING.md` first - it is a reading path matched to
+this project, with a one-week plan and the vocabulary an interviewer will use.
 
 ---
 
 ## What it will do
 
-| Capability | Phase |
-| --- | --- |
-| Receive MAVLink over UDP, count packets and CRC errors | 1 |
-| Decode the core telemetry message set into live state | 2 |
-| Hand-rolled frame parser (magic, CRC-16/MCRF4XX, CRC extra) | 3 |
-| Terminal dashboard with attitude indicator and link stats | 4 |
-| JSONL logging and timed replay | 5 |
-| Alerts and geofence warnings | 6 (stretch) |
+| Capability | Phase | State |
+| --- | --- | --- |
+| Receive MAVLink over UDP, count packets and CRC errors | 1 | done |
+| Decode the core telemetry message set into live state | 2 | next |
+| Hand-rolled frame parser (magic, CRC-16/MCRF4XX, CRC extra) | 3 | |
+| Terminal dashboard with attitude indicator and link stats | 4 | |
+| JSONL logging and timed replay | 5 | |
+| Alerts and geofence warnings | 6 (stretch) | |
 
 ---
 
@@ -144,25 +148,49 @@ of "something arrived".
 
 ## Running MavScope
 
-```powershell
-cargo run --release
-```
-
-Every mode takes `--port` (default `14550`) and `--hexdump`.
+Two terminals. **Terminal 1** - the decoder:
 
 ```powershell
-cargo run --release -- live              # receive and show the dashboard
-cargo run --release -- live --hexdump    # also dump raw frames as hex
-cargo run --release -- replay logs/2026-11-17T10-00-00.jsonl
-cargo run --release -- replay logs/flight.jsonl --speed 4
-cargo run --release -- mock              # stand-in drone for testing
+cargo run --release -- live
 ```
 
-Phase 0 supports none of these yet; it prints:
+**Terminal 2** - a drone to talk to, if SITL is not running:
+
+```powershell
+cargo run --release -- mock --frames 12 --rate 2
+```
+
+Each frame prints as one line, and the session ends with a reconciliation:
 
 ```
-mavscope 0.1.0
+[000001] HEARTBEAT              msgid=0   len=9   seq=0   sys=1 comp=1 crc=0x8BD9
+[000002] SYS_STATUS             msgid=1   len=31  seq=1   sys=1 comp=1 crc=0x0F11
+...
+
+--- link summary ---
+  datagrams received : 12
+  frames decoded     : 12
+  checksum errors    : 0
+  unknown message id : 0
+  bad magic          : 0
+  unsupported version: 0
+  truncated          : 0
 ```
+
+### Options
+
+| Flag | Mode | Meaning |
+| --- | --- | --- |
+| `--port` | both | UDP port, default `14550` |
+| `--hexdump` | live | print a hex dump beneath every frame |
+| `--max-frames` | live | stop after N good frames (`0` = until Ctrl-C) |
+| `--max-datagrams` | live | stop after N datagrams (`0` = until Ctrl-C) |
+| `--frames` | mock | frames to send (`0` = until interrupted) |
+| `--rate` | mock | frames per second (`0` = unthrottled) |
+
+Ctrl-C stops the listener cleanly and prints the summary.
+
+`replay` arrives in Phase 5.
 
 ---
 
@@ -202,14 +230,17 @@ something that quietly accumulates.
 mavscope/
   Cargo.toml
   src/
+    lib.rs         library root (exists so tests can link the decoder)
     main.rs        process entry point and CLI dispatch
-    link.rs        UDP bind and receive loop          (Phase 1)
-    frames.rs      hand-rolled MAVLink v2 parser     (Phase 3)
-    messages.rs    decoded message types             (Phase 2)
-    state.rs       shared TelemetryState + counters  (Phase 2)
-    log.rs         JSONL write and replay            (Phase 5)
-    ui.rs          ratatui dashboard                 (Phase 4)
-  tests/           parser vectors, end-to-end run    (Phase 3+)
+    link.rs        UDP bind, receive loop, mock sender   (Phase 1, done)
+    frames.rs      MAVLink v2 envelope parsing and CRC  (Phase 1, done)
+    messages.rs    decoded message types                (Phase 2)
+    state.rs       LinkStats, then TelemetryState       (Phase 1, growing)
+    log.rs         JSONL write and replay               (Phase 5)
+    ui.rs          ratatui dashboard                    (Phase 4)
+  tests/
+    live_capture.rs  mock sender -> real receiver, over a real socket
   AGENTS.md        condensed brief for future sessions
+  LEARNING.md      reading path for someone new to drones
   WALKTHROUGH.md   plain-language guide and interview prep
 ```
