@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "What the main window may do: listen for events and call the app's own commands. No filesystem, shell, HTTP or clipboard access is granted.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

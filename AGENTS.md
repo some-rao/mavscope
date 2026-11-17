@@ -60,8 +60,9 @@ Rust edition 2021, stable toolchain, `tokio` for async.
 - **3 Hand-rolled parser** - byte-level v2 parser, CRC-16/MCRF4XX with CRC extra,
   `HEARTBEAT` and `GPS_RAW_INT` decoded manually, byte-vector fixtures. **Done.**
 - **4 Tauri desktop dashboard** - Tauri 2.0 window, artificial horizon, `--` for
-  missing data, live values pushed from the receive loop. The Phase 2 text
-  snapshot stays as the headless mode.
+  missing data, live values pushed from the receive loop, Start/Stop controls
+  that release and rebind the port. The Phase 2 text snapshot stays as the
+  headless mode. **Done.**
 - **5 Logging + replay** - JSONL with wall-clock stamps, replay at original rate
   with `--speed Nx`.
 - **6 Stretch** - low battery, GPS loss, link silence, geofence radius.
@@ -103,6 +104,28 @@ Recorded so future sessions do not "fix" them by accident:
   `ratatui`/`crossterm` are no longer planned. The Tauri app lives in
   `src-tauri/` and depends on the `mavscope` library by path, so there is still
   one decoder, not two.
+- **Phase 4 frontend is static HTML with no npm.** The owner chose this on
+  2026-11-17, superseding the earlier note that Tauri implies a Node toolchain.
+  `withGlobalTauri: true` exposes the v2 API as `window.__TAURI__`; the page uses
+  `core.invoke` and `event.listen` directly. Do not "modernise" this by adding
+  Vite, React or `@tauri-apps/api` without asking: one `cargo build --workspace`
+  must remain enough to build the whole app.
+- **Workspace, not a standalone crate.** The root `Cargo.toml` declares
+  `members = ["src-tauri"]`. Every verification command must use `--workspace`;
+  a plain `cargo test` silently skips the app's three `view.rs` tests.
+- **The window receives state through an observer, not a second decoder.**
+  `link::open_live` binds the socket, `link::serve_with` runs the one receive
+  loop and calls `on_update(&Session)` after every datagram. Terminal mode passes
+  a no-op observer; the app passes one that throttles events to 50 ms and emits a
+  `SessionView`. `LiveConfig.quiet` suppresses stdout while keeping stderr.
+- **Tauri window sizes are physical pixels.** CSS sizes are logical pixels, so
+  on a scaled display a 1200px window is only ~740 CSS px wide. The config uses
+  1800x1000 with compact and stacked CSS breakpoints, and the page scrolls as a
+  last resort. Do not reduce the window size to "1200x700" to match the CSS;
+  that is what clips the dashboard on Windows with 150-200% scaling.
+- **Stopping the receiver aborts and awaits the task.** A bare `abort()` is not
+  enough: the socket is only released once the task reaches an await point. The
+  stop command awaits the handle so a restart on the same port cannot fail.
 - **Phase 3 is a cross-check, not a replacement.** `messages::manual` decodes
   `HEARTBEAT` (id 0) and `GPS_RAW_INT` (id 24) from the raw payload bytes. The
   production path takes the **numeric** fields from that parser and only the
@@ -129,6 +152,8 @@ In use (approved by the owner):
 | `clap` (derive) | 4.6 | CLI parsing | 1 |
 | `tokio` | 1.54 | async UDP receive, timers, Ctrl-C | 1 |
 | `mavlink` | 0.21 | official dialect definitions and payload decoding | 2 |
+| `tauri`, `tauri-build` | 2 | desktop shell, IPC commands, event push | 4 |
+| `serde` (derive) | 1 | JSON-serialisable `SessionView` for the window | 4 |
 
 Tokio features are limited to `rt-multi-thread`, `macros`, `net`, `time`,
 `signal`. `mavlink` is pinned to `default-features = false, features = ["std",
@@ -140,19 +165,13 @@ Planned, not yet approved:
 
 | Crate | Purpose | Phase |
 | --- | --- | --- |
-| `serde`, `serde_json` | JSONL logging | 5 |
+| `serde_json` | JSONL logging (serde itself is already approved) | 5 |
 
-Approved by the owner for Phase 4, **not yet added**:
-
-| Dependency | Purpose |
-| --- | --- |
-| `tauri` 2, `tauri-build` 2 | desktop shell, IPC commands, event push |
-| `@tauri-apps/cli`, `@tauri-apps/api` (npm) | build tooling and frontend bindings |
-| WebView2 runtime | system webview on Windows (preinstalled on Windows 11) |
-
-The Tauri decision implies a Node.js toolchain for the frontend build. Nothing in
-this table may be installed before Phase 4 begins; Phase 3 needs no new
-dependency.
+Planned but **deliberately not used**: `@tauri-apps/cli`, `@tauri-apps/api` and
+any npm package. The frontend in `ui/` is static HTML/CSS/JS embedded by
+`tauri-build`; `withGlobalTauri: true` exposes `window.__TAURI__`. There is no
+`node_modules` tree and no frontend build step. WebView2 is a system runtime
+(preinstalled on Windows 11), not a crate.
 
 Protocol constants (message IDs, payload lengths, `crc_extra` values) were read
 from the official generated MAVLink C headers in `mavlink/c_library_v2`, not
@@ -164,9 +183,15 @@ recalled from memory. If a value is ever added, cite the same source.
   installed but daemon stopped, `pymavlink` absent.
 - Because of that, Phases 1-5 are developed against the mock sender; SITL is
   verified opportunistically and any gap is reported, not papered over.
-- **SITL remains unverified as of Phase 3.** The Docker daemon is not running on
+- **Phase 4 is verified end to end against the real window.** With WebView2
+  remote debugging enabled, the running `mavscope-app` window was fed the built-in
+  mock sender; its DOM showed the decoded `LOITER`/armed state, position, battery
+  and `24 agreed` from the hand check, then a Stop/Listen cycle re-bound the same
+  port and received a fresh stream. SITL itself is still unverified (Docker daemon
+  stopped), so do not present a SITL session as tested.
+- **SITL remains unverified as of Phase 4.** The Docker daemon is not running on
   this machine, so `README.md` marks the SITL commands as documented-but-untested.
-  Everything claimed for Phases 1-3 was demonstrated against the built-in mock
+  Everything claimed for Phases 1-4 was demonstrated against the built-in mock
   sender over a real UDP socket. Do not present SITL as verified until a real
   session against `sim_vehicle.py` has happened.
 - Windows has no `--network host` for Docker, so SITL ports must be published
@@ -178,7 +203,11 @@ recalled from memory. If a value is ever added, cite the same source.
 ## Verification command
 
 ```powershell
-cargo build; cargo test; cargo clippy --all-targets -- -D warnings
+cargo build --workspace --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
-A phase is not done until all three are clean.
+A phase is not done until all four are clean. `--workspace` is required because
+`src-tauri` is a second crate.

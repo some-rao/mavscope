@@ -1,0 +1,477 @@
+/*
+ * MavScope desktop dashboard.
+ *
+ * One dark theme, no framework. The palette is deliberately close to a real
+ * glass-cockpit display: near-black background, low-saturation panels, amber for
+ * the aircraft symbol, and colour reserved for state that matters (armed, a
+ * failed hand check). Everything numeric is tabular so digits do not shift
+ * sideways when a value changes, which is the difference between a readout you
+ * can watch and one that flickers.
+ */
+
+:root {
+  --bg: #0b1016;
+  --panel: #111a24;
+  --panel-edge: #1d2a38;
+  --text: #e8eef5;
+  --muted: #7f93a8;
+  --accent: #ffcc4d;
+  --good: #59d18c;
+  --warn: #ff9f43;
+  --bad: #ff5c5c;
+  --mono: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  --sans: system-ui, "Segoe UI", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 12px;
+  padding: 14px 16px 10px;
+  background: radial-gradient(circle at 20% 0%, #14202d 0%, var(--bg) 55%);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  /* Scrolling is the last-resort fallback for a very small window. A ground
+     station must never silently clip a readout: if the viewport cannot fit the
+     dashboard, the operator can scroll to it instead of missing it. */
+  overflow-x: hidden;
+  overflow-y: auto;
+  user-select: none;
+}
+
+/* ---------- top bar ---------- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.brand-mark {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  align-self: center;
+}
+
+.brand-name {
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+.brand-sub {
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+
+.status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  padding: 5px 12px;
+  border: 1px solid var(--panel-edge);
+  border-radius: 999px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.status[data-kind="live"] {
+  color: var(--text);
+  border-color: #24483a;
+}
+.status[data-kind="live"] .status-dot {
+  background: var(--good);
+  box-shadow: 0 0 8px var(--good);
+}
+.status[data-kind="idle"] .status-dot {
+  background: var(--warn);
+}
+.status[data-kind="error"] {
+  color: var(--bad);
+  border-color: #4a2222;
+}
+.status[data-kind="error"] .status-dot {
+  background: var(--bad);
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.controls input {
+  width: 82px;
+  padding: 6px 8px;
+  border: 1px solid var(--panel-edge);
+  border-radius: 6px;
+  background: #0d151e;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.controls input:focus {
+  outline: 1px solid #33506d;
+}
+
+button {
+  padding: 7px 16px;
+  border: 1px solid #2b3f55;
+  border-radius: 6px;
+  background: #16222f;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  border-color: #3d5875;
+  background: #1b2a3a;
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ---------- panels ---------- */
+
+.layout {
+  display: grid;
+  /* The instrument column is a proportion of the window, capped, so the
+     artificial horizon grows with the window instead of staying 380px on a
+     1600px screen. The cap stops it from crowding the data panels. */
+  grid-template-columns: clamp(320px, 37%, 520px) minmax(0, 1fr);
+  gap: 14px;
+  min-height: 0;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* Two rows that share the height rather than two rows hugging their content.
+     Without this the panels stack at the top and leave a dead band underneath,
+     which reads as a rendering bug rather than as empty space. */
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 16px 14px;
+  border: 1px solid var(--panel-edge);
+  border-radius: 10px;
+  background: linear-gradient(180deg, #131d28 0%, var(--panel) 100%);
+  min-width: 0;
+}
+.panel h2 {
+  margin: 0 0 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.panel h2 .source {
+  float: right;
+  font-family: var(--mono);
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: #5d7288;
+}
+
+.attitude-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  /* The instrument is centred in whatever height the window gives the panel,
+     so the layout has no dead band at the bottom when the window is tall. */
+  justify-content: center;
+}
+
+.attitude-panel canvas {
+  /* The instrument is square and as large as the column allows. Its backing
+     store is resized in `main.js` to the displayed size times the device pixel
+     ratio, so it stays sharp when the window grows on a HiDPI display. */
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+}
+
+.readouts {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  width: 100%;
+  margin-top: 10px;
+}
+
+.readouts > div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 0;
+  border-top: 1px solid var(--panel-edge);
+}
+
+.label {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.value {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+}
+
+.readouts .value {
+  font-size: 17px;
+}
+
+/* ---------- key/value facts ---------- */
+
+.facts {
+  display: grid;
+  /* `auto-fit` with a small track means a narrow panel drops to one column on
+     its own instead of squeezing values until they ellipsize. */
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  gap: 10px 18px;
+  margin: 0;
+  align-content: start;
+}
+
+/* A row that owns the full panel width. Used for identifiers such as the
+   autopilot name, which are longer than a numeric column and must not be
+   ellipsized: "ARDUPILOTMEG..." tells the reader nothing. */
+.facts .wide {
+  grid-column: 1 / -1;
+}
+
+.facts dt {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+.facts dd {
+  margin: 0;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.subhead {
+  margin-top: 16px !important;
+}
+
+.mode {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  /* Pushed to the foot of the panel: the mode and armed state are the summary of
+     the panel, not another fact, so they belong on the bottom edge. */
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--panel-edge);
+}
+
+.mode-name {
+  font-family: var(--mono);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.badge {
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--panel-edge);
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.badge[data-armed="true"] {
+  border-color: #5a3a12;
+  background: #2a1d09;
+  color: var(--accent);
+}
+
+/* ---------- status bar ---------- */
+
+.statusbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+  padding: 8px 14px;
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  background: #0d151e;
+}
+
+.stat {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.stat .value {
+  font-size: 13px;
+}
+
+.stat[data-state="bad"] .value {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+/* ---------- compact viewports ---------- */
+
+/*
+ * Tauri's window dimensions are physical pixels, but CSS works in logical
+ * pixels. On a 150-200% scaled display a 1800px window is only ~1100px wide in
+ * CSS, so the roomy layout above would overflow. This breakpoint tightens the
+ * spacing and caps the instrument without changing any value or behaviour.
+ */
+@media (max-height: 700px), (max-width: 1100px) {
+  body {
+    gap: 8px;
+    padding: 10px 12px 8px;
+  }
+
+  .layout {
+    grid-template-columns: minmax(260px, 310px) minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .grid {
+    gap: 10px;
+  }
+
+  .panel {
+    padding: 9px 12px 10px;
+  }
+
+  .panel h2 {
+    margin-bottom: 6px;
+    font-size: 10px;
+  }
+
+  .attitude-panel canvas {
+    max-width: 236px;
+  }
+
+  .readouts {
+    margin-top: 6px;
+  }
+
+  .facts {
+    gap: 6px 12px;
+  }
+
+  .facts dt {
+    margin-bottom: 0;
+    font-size: 9px;
+  }
+
+  .facts dd {
+    font-size: 14px;
+  }
+
+  .label {
+    font-size: 9px;
+  }
+
+  .value {
+    font-size: 13px;
+  }
+
+  .readouts .value {
+    font-size: 15px;
+  }
+
+  .mode {
+    padding-top: 8px;
+  }
+
+  .mode-name {
+    font-size: 17px;
+  }
+
+  .badge {
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+
+  .statusbar {
+    gap: 4px 14px;
+    padding: 6px 10px;
+  }
+
+  .stat .value {
+    font-size: 12px;
+  }
+}
+
+/* A genuinely small window cannot show four panels beside the instrument.
+   Stack them, keep the panel grid responsive, and let the page scroll. */
+@media (max-height: 520px), (max-width: 800px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .attitude-panel canvas {
+    max-width: 180px;
+  }
+
+  .grid {
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    grid-template-rows: none;
+  }
+}

@@ -4,21 +4,21 @@ A MAVLink telemetry decoder and terminal ground station, written in Rust.
 
 MavScope receives the MAVLink v2 telemetry stream that an ArduPilot drone emits,
 decodes it, and renders the vehicle's live flight state in a desktop dashboard
-(Tauri 2.0), with a plain-text terminal snapshot for headless use. It also logs
-every decoded message to disk and can replay a recording back through the same
-code path.
+(Tauri 2.0), with a plain-text terminal snapshot for headless use. Phases 5 and
+6 will add logging, replay and alerts.
 
 It is built to be read as well as run: the wire format is hand-parsed and
 documented byte by byte, so the protocol knowledge is visible in the code rather
 than hidden inside a library.
 
-**Status: Phase 3 of 6 (hand-written payload parser and cross-check).** The
-decoder receives MAVLink v2 frames over UDP, validates them, decodes the seven
-core messages into live flight state, and can display that state as a one-second
-text snapshot. `HEARTBEAT` and `GPS_RAW_INT` are also decoded a second time, by
-hand, at documented byte offsets, and the two implementations are compared on
-every one of those frames. Each phase is delivered and reviewed separately; see
-`WALKTHROUGH.md` for what each phase contains and how to explain it.
+**Status: Phase 4 of 6 (Tauri desktop dashboard).** The decoder receives MAVLink
+v2 frames over UDP, validates them, decodes the seven core messages into live
+flight state, and can show that state either as a one-second text snapshot or in
+a desktop window with an artificial horizon. `HEARTBEAT` and `GPS_RAW_INT` are
+also decoded a second time, by hand, at documented byte offsets, and the two
+implementations are compared on every one of those frames. Each phase is
+delivered and reviewed separately; see `WALKTHROUGH.md` for what each phase
+contains and how to explain it.
 
 **New to drones?** Read `LEARNING.md` first - it is a reading path matched to
 this project, with a one-week plan and the vocabulary an interviewer will use.
@@ -32,8 +32,8 @@ this project, with a one-week plan and the vocabulary an interviewer will use.
 | Receive MAVLink over UDP, count packets and CRC errors | 1 | done |
 | Decode the core telemetry message set into live state | 2 | done |
 | Hand-written `HEARTBEAT` / `GPS_RAW_INT` decoders, cross-checked live | 3 | done |
-| Desktop dashboard (Tauri 2.0) with attitude indicator and link stats | 4 | next |
-| JSONL logging and timed replay | 5 | |
+| Desktop dashboard (Tauri 2.0) with attitude indicator and link stats | 4 | done |
+| JSONL logging and timed replay | 5 | next |
 | Alerts and geofence warnings | 6 (stretch) | |
 
 ---
@@ -45,9 +45,10 @@ this project, with a one-week plan and the vocabulary an interviewer will use.
   - ArduPilot SITL (Software In The Loop) — preferred, see below, or
   - the built-in mock sender — available from Phase 1 and enough for the whole
     of Phases 1-5
-- For the desktop dashboard only (Phase 4): **Node.js 18+** and the **WebView2
-  runtime** (preinstalled on Windows 11). The CLI and the text snapshot need
-  neither.
+- For the desktop dashboard only: the **WebView2 runtime** (preinstalled on
+  Windows 11). **No Node.js and no npm are needed**: the window is plain HTML,
+  CSS and JavaScript, embedded by Tauri at compile time. The CLI and the text
+  snapshot need neither WebView2 nor Node.
 
 Nothing else. There is no database, no external service, no hardware.
 
@@ -229,6 +230,39 @@ Ctrl-C stops the listener cleanly and prints the final state and summary.
 
 ---
 
+## Running the desktop dashboard
+
+One command starts the window:
+
+```powershell
+cargo run --release --bin mavscope-app
+```
+
+The window begins listening on UDP `14550` as soon as it opens, so a running SITL
+or mock sender is picked up immediately. The port field and the **Listen** /
+**Stop** buttons control the receiver; **Stop** frees the port, and **Listen**
+binds it again. The status pill reports `live`, `listening` (no data yet) or
+`idle` (no update for N seconds), so a silent link is visible rather than looking
+like a healthy frozen display.
+
+To drive it without SITL, leave the window open and run this in a second terminal:
+
+```powershell
+cargo run --release --bin mavscope -- mock --rate 20
+```
+
+The dashboard receives exactly the same events the text mode prints: Rust pushes
+one state snapshot at most every 50 ms, and the window renders only the newest
+one. Missing values show as `--`, never as `0`.
+
+> Tauri sizes windows in **physical** pixels while CSS uses logical pixels. On a
+> display scaled to 150-200% the window looks smaller in CSS terms, so the
+> stylesheet has compact and stacked layouts that keep every readout reachable
+> (and scroll if even that is too small). The window's default size is chosen so
+> the full dashboard fits on a 1080p display at 162% scaling.
+
+---
+
 ## Decoded message set
 
 Definitions come from the official MAVLink **common** dialect, not from memory.
@@ -255,13 +289,16 @@ such frame. The snapshot's `verify` line counts those comparisons.
 Every phase must leave the tree green:
 
 ```powershell
-cargo build
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo build --workspace --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
-Clippy is run with `-D warnings` so a warning is a build failure rather than
-something that quietly accumulates.
+The `--workspace` flag matters: `src-tauri` is a second crate, so a plain
+`cargo test` would silently skip the window code. Clippy is run with
+`-D warnings` so a warning is a build failure rather than something that quietly
+accumulates.
 
 ## Project layout
 
@@ -276,7 +313,18 @@ mavscope/
     messages.rs    payload decoding, hand-written check   (Phase 2-3, done)
     state.rs       LinkStats and TelemetryState          (Phase 1-2, done)
     log.rs         JSONL write and replay               (Phase 5)
-  src-tauri/       Tauri 2.0 desktop app                (Phase 4)
+  src-tauri/       Tauri 2.0 desktop app                 (Phase 4, done)
+    src/main.rs    thin binary entry point
+    src/lib.rs     window setup, managed receiver state
+    src/control.rs start/stop commands, event throttle  (Phase 4, done)
+    src/view.rs    serializable SessionView + tests     (Phase 4, done)
+    tauri.conf.json window, CSP, embedded frontend
+    capabilities/  least-privilege permissions
+    icons/         application icons                    (Phase 4, done)
+  ui/              static frontend, no npm              (Phase 4, done)
+    index.html     dashboard markup
+    style.css      dark cockpit theme, responsive layouts
+    main.js        bridge, rendering, attitude canvas
   tests/
     live_capture.rs   mock sender -> real receiver, over a real socket
     parser_vectors.rs hand-written byte fixtures for HEARTBEAT and GPS_RAW_INT

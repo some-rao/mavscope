@@ -66,6 +66,13 @@ pub struct LiveConfig {
     /// frame. The two modes are mutually exclusive on purpose: mixing them turns
     /// the dashboard into a scrolling log.
     pub snapshot: bool,
+    /// Suppress all progress output on stdout.
+    ///
+    /// The desktop app sets this for two reasons: nobody is looking at a
+    /// console, and the window is fed the same session through
+    /// [`serve_with`]'s observer. Errors still go to stderr, because a missing
+    /// console is not a reason to hide a failure.
+    pub quiet: bool,
     /// Stop after this many valid frames. Zero means run until Ctrl-C.
     pub max_frames: u64,
     /// Stop after this many datagrams, valid or not. Zero means run until
@@ -86,15 +93,40 @@ pub struct MockConfig {
     pub rate_hz: f64,
 }
 
+/// Bind the listener socket without starting to receive.
+///
+/// Split out so a caller can report "port already in use" as an immediate
+/// failure rather than as an error swallowed by a background task. The desktop
+/// app binds here, then hands the socket to [`serve_with`].
+pub async fn open_live(port: u16) -> io::Result<UdpSocket> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    UdpSocket::bind(address).await
+}
+
 /// Bind the listener and run the receive loop.
 ///
 /// Returns the session - link counters plus the decoded flight state - so the
 /// caller can print a summary or assert on it.
 pub async fn run_live(port: u16, cfg: LiveConfig) -> io::Result<Session> {
+    run_live_with(port, cfg, |_| {}).await
+}
+
+/// [`run_live`], plus an observer called after every datagram.
+///
+/// The callback receives the session *after* the datagram has been parsed and
+/// decoded, so everything it sees is complete and consistent. It runs on the
+/// receive loop's thread, so it must be cheap - the desktop app throttles its
+/// event emission inside the callback rather than doing work here.
+pub async fn run_live_with<F>(port: u16, cfg: LiveConfig, on_update: F) -> io::Result<Session>
+where
+    F: FnMut(&Session),
+{
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let socket = UdpSocket::bind(address).await?;
-    println!("mavscope: listening on udp://{address}");
-    serve(socket, cfg).await
+    if !cfg.quiet {
+        println!("mavscope: listening on udp://{address}");
+    }
+    serve_with(socket, cfg, on_update).await
 }
 
 /// Receive, decode and report frames on an already-bound socket.
@@ -103,6 +135,22 @@ pub async fn run_live(port: u16, cfg: LiveConfig) -> io::Result<Session> {
 /// the port the OS chose, and point the mock sender at it - which keeps the test
 /// suite from colliding with a real SITL instance on 14550.
 pub async fn serve(socket: UdpSocket, cfg: LiveConfig) -> io::Result<Session> {
+    serve_with(socket, cfg, |_| {}).await
+}
+
+/// [`serve`], plus an observer called after every datagram.
+///
+/// This is the single receive loop. The terminal mode passes a no-op observer
+/// and prints; the desktop app passes one that pushes state to the window. Both
+/// therefore exercise exactly the same parsing, decoding and counting code.
+pub async fn serve_with<F>(
+    socket: UdpSocket,
+    cfg: LiveConfig,
+    mut on_update: F,
+) -> io::Result<Session>
+where
+    F: FnMut(&Session),
+{
     let mut session = Session::default();
     let mut buf = vec![0u8; MAX_DATAGRAM];
 
@@ -121,12 +169,14 @@ pub async fn serve(socket: UdpSocket, cfg: LiveConfig) -> io::Result<Session> {
     loop {
         tokio::select! {
             _ = &mut interrupt => {
-                println!("\nmavscope: interrupted");
+                if !cfg.quiet {
+                    println!("\nmavscope: interrupted");
+                }
                 break;
             }
-            // The `if` guard disables the branch entirely in per-frame mode, so
-            // no timer work happens at all unless it was asked for.
-            _ = ticks.tick(), if cfg.snapshot => {
+            // The `if` guard disables the branch entirely when the mode is off,
+            // so no timer work happens at all unless it was asked for.
+            _ = ticks.tick(), if cfg.snapshot && !cfg.quiet => {
                 print!("{}", session.snapshot(SystemTime::now()));
             }
             received = socket.recv_from(&mut buf) => {
@@ -134,7 +184,13 @@ pub async fn serve(socket: UdpSocket, cfg: LiveConfig) -> io::Result<Session> {
                 session.link.datagrams += 1;
                 process_datagram(&buf[..len], &cfg, &mut session);
 
-                if !cfg.snapshot && session.link.datagrams % 100 == 0 {
+                // Notify only after the datagram has been fully parsed and
+                // decoded, so an observer can never see a half-updated session.
+                // This single line is why the terminal mode and the desktop
+                // window cannot drift apart: both are looking at the same state.
+                on_update(&session);
+
+                if !cfg.quiet && !cfg.snapshot && session.link.datagrams % 100 == 0 {
                     println!("  -- {}", session.link.ticker());
                 }
                 if cfg.max_frames > 0 && session.link.frames >= cfg.max_frames {
@@ -167,20 +223,20 @@ fn process_datagram(datagram: &[u8], cfg: &LiveConfig, session: &mut Session) {
                 // that can fail is interpreting the payload.
                 match messages::decode(frame.msgid, frame.payload, &mut session.telemetry) {
                     Ok(decoded) => {
-                        if !cfg.snapshot {
+                        if !cfg.quiet && !cfg.snapshot {
                             print_frame(&frame, ordinal, Some(decoded), &session.telemetry);
                         }
                     }
                     Err(err) => {
                         session.link.decode_errors += 1;
-                        if !cfg.snapshot {
+                        if !cfg.quiet && !cfg.snapshot {
                             print_frame(&frame, ordinal, None, &session.telemetry);
                         }
                         eprintln!("  ! {err}");
                     }
                 }
 
-                if cfg.hexdump && !cfg.snapshot {
+                if cfg.hexdump && !cfg.quiet && !cfg.snapshot {
                     print!("{}", format_hexdump(&remaining[..frame.frame_len]));
                 }
                 offset += frame.frame_len;
@@ -524,6 +580,52 @@ mod tests {
         assert_eq!(session.link.frames, 1);
         assert_eq!(session.link.decode_errors, 1);
         assert_eq!(session.link.accounted_for(), 1, "no double counting");
+    }
+
+    #[tokio::test]
+    async fn the_observer_sees_every_datagram_in_order() {
+        // This is the desktop app's data path: the same loop, with a callback
+        // instead of a print. It must fire once per datagram and always after
+        // the decode, never before.
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let target = socket.local_addr().expect("local address");
+        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("bind sender");
+
+        let first = frames::build_frame(1, 1, 1, 0, &[0u8; 9]).expect("heartbeat frame");
+        let second = frames::build_frame(2, 1, 1, 30, &[0u8; 28]).expect("attitude frame");
+        sender.send_to(&first, target).await.expect("send");
+        sender.send_to(&second, target).await.expect("send");
+
+        let mut seen = 0u64;
+        let mut counts_seen = Vec::new();
+        let session = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with(
+                socket,
+                LiveConfig {
+                    quiet: true,
+                    max_datagrams: 2,
+                    ..LiveConfig::default()
+                },
+                |session| {
+                    seen += 1;
+                    counts_seen.push(session.telemetry.counts.tracked_total());
+                },
+            ),
+        )
+        .await
+        .expect("the receiver must not hang")
+        .expect("the receive loop must not fail");
+
+        assert_eq!(seen, 2, "one callback per datagram");
+        assert_eq!(
+            counts_seen,
+            vec![1, 2],
+            "each callback sees the message it just decoded"
+        );
+        assert_eq!(session.link.datagrams, 2);
+        assert_eq!(session.telemetry.counts.heartbeat, 1);
+        assert_eq!(session.telemetry.counts.attitude, 1);
     }
 
     #[test]

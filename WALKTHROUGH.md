@@ -14,8 +14,9 @@ design decision in the repository without editing a single line of it.
 
 A drone in flight streams a continuous, binary telemetry feed telling anyone
 listening where it is, how it is oriented, how much battery is left and what it
-intends to do next. MavScope listens to that feed, decodes it, and draws it on a
-terminal dashboard - a ground station in software. The feed is **MAVLink**, the
+intends to do next. MavScope listens to that feed, decodes it, and draws it on a desktop dashboard or in a
+plain-text terminal snapshot - a ground station in software. The feed is
+**MAVLink**, the
 de-facto standard for this in the open-source and much of the commercial drone
 world. The drone is **ArduPilot SITL**, which runs the genuine autopilot firmware
 on a laptop so no hardware is needed.
@@ -738,11 +739,172 @@ refuses to guess.
 
 ---
 
+## Phase 4 - Tauri desktop dashboard
+
+### What was built and why
+
+Phases 1-3 produced a decoder you could read on a terminal. Phase 4 gives it a
+window without changing the decoder. Three pieces were added:
+
+1. **`src-tauri/`** - a Tauri 2.0 crate that owns the window, two IPC commands
+   (`start`, `stop`) and the event channel to the page. It depends on `mavscope`
+   by path, so there is still exactly one parser in the repository.
+2. **`ui/`** - static `index.html`, `style.css` and `main.js`. No npm, no
+   bundler, no `node_modules`. `withGlobalTauri: true` exposes `window.__TAURI__`,
+   so the page calls `core.invoke` and `event.listen` directly. The owner chose
+   this to keep the demo to one `cargo build`.
+3. **A hook in the library** - `open_live(port)` binds the socket so bind errors
+   are reported immediately; `serve_with(socket, cfg, on_update)` runs the same
+   receive loop as before and calls the observer after each fully decoded
+   datagram. `run_live` and `serve` are thin wrappers with a no-op observer.
+
+The window shows a canvas artificial horizon, vehicle identity and mode, fused
+position (or raw GPS when the fused estimate is missing, labelled so the source
+is never ambiguous), flight numbers, battery and GNSS, plus a status bar with
+link counters and the Phase 3 hand-check result. The two front ends cannot drift:
+both read the same `Session`.
+
+### Key concepts
+
+**One decoder, two front ends.** The Tauri crate never touches a UDP packet. It
+asks the library to bind, then hands the socket to `serve_with` on a background
+task and forwards `SessionView` snapshots to the page. The terminal passes a
+no-op observer. That is the observer pattern used to avoid a second protocol
+implementation - the classic ground-station bug is a GUI that disagrees with the
+logger because someone copied the parsing code.
+
+**A serialisable boundary.** `view.rs` converts the library's `Session` into
+`SessionView`, a flat structure with `camelCase` fields. Keeping `serde` out of
+the library means the terminal build has no serialisation dependency, and the
+window has a small documented interface instead of "whatever the state struct
+happens to hold today". Every missing value stays `null` all the way to
+JavaScript, where it becomes `--` - never `0`. The three tests in `view.rs` pin
+that an empty session stays empty, that decoded numbers pass through unchanged,
+and that a clock before 1970 cannot panic the timestamp.
+
+**Throttling at the source.** A SITL stream can run at hundreds of frames a
+second; a display cannot read more than a few dozen changes a second. The
+observer emits at most once per 50 ms (20 Hz) and emits the first update
+immediately. The receive loop itself stays unaware of the window's frame rate,
+and the terminal mode is unaffected. The library test
+`the_observer_sees_every_datagram_in_order` proves the callback runs once per
+datagram and always *after* the decode.
+
+**The instrument is geometry, not an image.** The canvas is clipped to a circle;
+the sky and ground are drawn in a coordinate system translated by pitch and
+rotated by roll, while the aircraft symbol and the roll pointer are drawn
+outside that transform because they are fixed to the airframe. With no attitude
+data the world is omitted entirely - a level blue-and-brown horizon would look
+like a perfectly level aircraft, which is a claim the program cannot make. The
+canvas backing store is sized to the displayed size times the device pixel ratio
+so the drawing stays sharp when the window grows.
+
+**Window sizes are physical pixels.** On this machine (162% display scaling) a
+1200px Tauri window is only about 740 CSS pixels wide. The first window build was
+therefore clipped even though the page was correct in a browser at the same
+nominal size. The config now asks for 1800x1000 and the stylesheet has compact
+and stacked breakpoints, with scrolling as a last resort. A readout must never
+be clipped just because the operating system scales the display.
+
+**Stop means abort *and* await.** `abort()` only takes effect at the task's next
+await point. The stop command awaits the handle, which guarantees the socket has
+been dropped before `start` binds it again. Binding happens in the command, not
+inside the task, so "address in use" comes back as a visible error string in the
+status pill instead of vanishing into a background thread.
+
+**Least privilege.** The capability grants only `core:default`, and the CSP
+allows scripts and styles from the app itself plus Tauri's IPC origin. The window
+has no filesystem, shell, HTTP or clipboard access.
+
+### How to run and demo it
+
+```powershell
+cargo run --release --bin mavscope-app
+```
+
+The window opens and starts listening on UDP `14550` immediately. In a second
+terminal send it live frames:
+
+```powershell
+cargo run --release --bin mavscope -- mock --rate 20
+```
+
+For the demo, point at three things in order: the artificial horizon moving with
+roll and pitch; the `Position` panel heading changing from `fused` to absent when
+you stop sending `GLOBAL_POSITION_INT`; and the `hand check` count in the status
+bar climbing in step with the frames. Then press **Stop**, send another mock
+burst - nothing arrives - and press **Listen** again: the port is rebound and the
+counters start fresh. Finally, stop sending data and watch the status pill change
+from `live` to `idle · no update for N s`; the age is computed from the wall
+clock, so it keeps counting when events stop. That is the anti-staleness story an
+interviewer will want to hear.
+
+The phase was verified against the *real* window, not only a browser mock: with
+WebView2 remote debugging enabled, the running app received the mock stream and
+its DOM showed `LOITER`, `armed`, the fused position, 12.3 V, `3D_FIX` and
+`24 agreed`; a Stop/Listen cycle then re-bound port 14550 and received a new
+stream with fresh counters. SITL itself is still **unverified** - the Docker
+daemon is stopped on this machine - so do not claim a SITL session in an
+interview. The mock sender goes over a real UDP socket and uses the real encoder.
+
+Verification command for this phase (all four clean):
+
+```powershell
+cargo build --workspace --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+### Likely interview questions
+
+**1. Why Tauri rather than Electron, or a UI written entirely in Rust?**
+Tauri uses the system WebView2 runtime instead of shipping a browser, so the
+binary is far smaller, and it lets the existing Rust library remain the whole
+application logic. A Rust-only UI would have meant rewriting canvas drawing and
+layout from scratch; Electron would have added a Chromium copy and a Node build
+step. Here `cargo build --workspace` produces a working app, and the only new
+crate for the window is `tauri` plus `serde` for the payload.
+
+**2. Walk me through the path from a UDP packet to a number on the screen.**
+`open_live(14550)` binds the socket; `serve_with` parses and checks the frame,
+decodes the payload into `Session`, and calls the observer after the state is
+complete. The observer builds `SessionView` and emits it as a
+`mavscope://telemetry` event, at most every 50 ms. The page's `event.listen`
+callback receives the object and `render()` writes text into the DOM and redraws
+the horizon canvas. No polling, no second parser, no shared mutable state across
+threads.
+
+**3. Why throttle in Rust, and why 50 ms specifically?**
+Because the receive rate is set by the drone, not by the display, and 200 layout
+passes a second would burn CPU for changes nobody can read. The observer is the
+single place that knows both sides, so the limit lives there and the library's
+receive loop stays generic. 20 Hz is already faster than the eye can resolve
+fine numeric changes; the first event is never delayed, and the age counter
+keeps ticking from the wall clock even after events stop.
+
+**4. How does the dashboard distinguish "not reported" from "reported as zero"?**
+The library uses `Option` for every value that may be absent. `SessionView`
+preserves that as JSON `null`, and `main.js` has one `num()` helper that renders
+`null`, `undefined`, `NaN` and `Infinity` as `--` while formatting real numbers.
+So a battery of exactly 0 V shows `0.0 V`, and a battery that was never reported
+shows `--`. The empty horizon is handled the same way: no attitude means no
+horizon is drawn, rather than a fictitious level one.
+
+**5. What happens if the port is already in use, and how do you restart cleanly?**
+The socket is bound in the `start` command, before the task is spawned, so a bind
+failure reaches the page as the command's error string - the status pill shows
+the real OS message. On stop, the task handle is aborted and then awaited; the
+socket is dropped when the task ends, so a following `start` can bind the same
+port. Spawning a new task without that await could fail with "address in use"
+purely because the old task had not been scheduled yet.
+
+---
+
 ## What comes next
 
-**Phase 4 - Tauri 2.0 desktop dashboard.** At the owner's request this replaces
-the originally briefed ratatui dashboard. The window lives in `src-tauri/` and
-depends on the `mavscope` library by path, so there is still exactly one decoder:
-the receive loop runs in-process and pushes `Session` snapshots to the webview as
-events. The Phase 2 text snapshot stays as the headless mode and is not deleted.
-This phase is the first one that needs a Node.js toolchain.
+**Phase 5 - JSONL logging and timed replay.** A new `src/log.rs` will write each
+decoded message with a wall-clock timestamp and read it back through the same
+`Session` state, with a `replay` subcommand and a `--speed Nx` option. `serde` is
+already approved and in the tree; `serde_json` still needs approval before it is
+added. The dashboard should not need to change: it already consumes `SessionView`.

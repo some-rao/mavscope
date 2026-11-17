@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MavScope</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">MavScope</span>
+        <span class="brand-sub">MAVLink v2 &middot; common dialect</span>
+      </div>
+
+      <div class="status" id="status" data-kind="idle">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-text">starting</span>
+      </div>
+
+      <form class="controls" id="controls">
+        <label for="port">UDP port</label>
+        <input
+          id="port"
+          name="port"
+          type="number"
+          inputmode="numeric"
+          min="1"
+          max="65535"
+          step="1"
+          value="14550"
+        />
+        <button id="listen" type="submit">Listen</button>
+        <button id="stop" type="button" disabled>Stop</button>
+      </form>
+    </header>
+
+    <main class="layout">
+      <section class="panel attitude-panel">
+        <h2>Attitude</h2>
+        <canvas id="horizon" width="380" height="380" aria-label="Artificial horizon"></canvas>
+        <div class="readouts">
+          <div><span class="label">Roll</span><span class="value" id="roll">--</span></div>
+          <div><span class="label">Pitch</span><span class="value" id="pitch">--</span></div>
+          <div><span class="label">Yaw</span><span class="value" id="yaw">--</span></div>
+        </div>
+      </section>
+
+      <div class="grid">
+        <section class="panel">
+          <h2>Vehicle</h2>
+          <dl class="facts">
+            <div class="wide"><dt>Autopilot</dt><dd id="autopilot">--</dd></div>
+            <div><dt>Type</dt><dd id="vehicle-type">--</dd></div>
+            <div><dt>Status</dt><dd id="system-status">--</dd></div>
+          </dl>
+          <div class="mode">
+            <span class="mode-name" id="mode">--</span>
+            <span class="badge" id="armed" data-armed="false">--</span>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>Position <span class="source" id="position-source">--</span></h2>
+          <dl class="facts">
+            <div><dt>Latitude</dt><dd id="position-lat">--</dd></div>
+            <div><dt>Longitude</dt><dd id="position-lon">--</dd></div>
+            <div><dt>Altitude</dt><dd id="position-alt">--</dd></div>
+            <div><dt>Above home</dt><dd id="position-rel">--</dd></div>
+            <div><dt>Heading</dt><dd id="position-heading">--</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel">
+          <h2>Flight</h2>
+          <dl class="facts">
+            <div><dt>Airspeed</dt><dd id="airspeed">--</dd></div>
+            <div><dt>Ground speed</dt><dd id="groundspeed">--</dd></div>
+            <div><dt>Climb</dt><dd id="climb">--</dd></div>
+            <div><dt>Throttle</dt><dd id="throttle">--</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel">
+          <h2>Power</h2>
+          <dl class="facts">
+            <div><dt>Voltage</dt><dd id="voltage">--</dd></div>
+            <div><dt>Current</dt><dd id="current">--</dd></div>
+            <div><dt>Remaining</dt><dd id="remaining">--</dd></div>
+          </dl>
+          <h2 class="subhead">GNSS</h2>
+          <dl class="facts">
+            <div><dt>Fix</dt><dd id="fix">--</dd></div>
+            <div><dt>Satellites</dt><dd id="satellites">--</dd></div>
+            <div><dt>HDOP</dt><dd id="hdop">--</dd></div>
+          </dl>
+        </section>
+      </div>
+    </main>
+
+    <footer class="statusbar">
+      <div class="stat"><span class="label">datagrams</span><span class="value" id="datagrams">--</span></div>
+      <div class="stat"><span class="label">frames</span><span class="value" id="frames">--</span></div>
+      <div class="stat"><span class="label">crc errors</span><span class="value" id="crc-errors">--</span></div>
+      <div class="stat"><span class="label">decode errors</span><span class="value" id="decode-errors">--</span></div>
+      <div class="stat"><span class="label">unknown id</span><span class="value" id="unknown-id">--</span></div>
+      <div class="stat"><span class="label">messages</span><span class="value" id="messages">--</span></div>
+      <div class="stat" id="verify-item" data-state="ok">
+        <span class="label">hand check</span><span class="value" id="verify">--</span>
+      </div>
+      <div class="stat"><span class="label">last update</span><span class="value" id="age">--</span></div>
+    </footer>
+
+    <script src="main.js"></script>
+  </body>
+</html>

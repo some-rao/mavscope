@@ -1,3 +1,10 @@
+[workspace]
+# The desktop app is a second crate that depends on this library by path, so
+# there is exactly one decoder. Making it a workspace member means one lockfile,
+# one `target/` directory, and `cargo test --workspace` covers both crates.
+members = ["src-tauri"]
+resolver = "2"
+
 [package]
 name = "mavscope"
 version = "0.1.0"

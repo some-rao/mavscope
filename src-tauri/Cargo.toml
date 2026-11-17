@@ -1,0 +1,30 @@
+[package]
+name = "mavscope-app"
+version = "0.1.0"
+edition = "2021"
+description = "MavScope desktop dashboard: a Tauri 2.0 shell around the mavscope library"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "mavscope_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mavscope-app"
+path = "src/main.rs"
+
+[dependencies]
+# The desktop shell: window, IPC commands, and the event channel to the webview.
+tauri = { version = "2", features = [] }
+
+# Turning the decoded session into the JSON the window consumes.
+serde = { version = "1", features = ["derive"] }
+
+# The one decoder. Depending on the library by path is what keeps the window and
+# the terminal from drifting apart: there is no second copy of the protocol.
+mavscope = { path = ".." }
+
+[build-dependencies]
+# Generates the context (embedded assets, capabilities) and Windows resources.
+tauri-build = { version = "2", features = [] }

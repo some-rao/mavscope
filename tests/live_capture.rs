@@ -48,6 +48,7 @@ async fn mock_stream_arrives_intact_and_decodes() {
             LiveConfig {
                 hexdump: false,
                 snapshot: false,
+                quiet: false,
                 max_frames: FRAMES,
                 max_datagrams: 0,
             },
@@ -141,6 +142,7 @@ async fn corruption_over_the_wire_is_counted_not_panicked() {
             LiveConfig {
                 hexdump: false,
                 snapshot: false,
+                quiet: false,
                 max_frames: 0,
                 max_datagrams: 2,
             },
@@ -189,6 +191,7 @@ async fn snapshot_mode_still_receives_and_decodes() {
             LiveConfig {
                 hexdump: false,
                 snapshot: true,
+                quiet: false,
                 max_frames: FRAMES,
                 max_datagrams: 0,
             },

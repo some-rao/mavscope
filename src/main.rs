@@ -96,6 +96,7 @@ async fn run(cli: Cli) -> io::Result<()> {
                 LiveConfig {
                     hexdump,
                     snapshot,
+                    quiet: false,
                     max_frames,
                     max_datagrams,
                 },
