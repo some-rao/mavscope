@@ -66,12 +66,13 @@ pub struct LiveConfig {
     /// frame. The two modes are mutually exclusive on purpose: mixing them turns
     /// the dashboard into a scrolling log.
     pub snapshot: bool,
-    /// Suppress all progress output on stdout.
+    /// Suppress progress output on stdout and per-frame diagnostics on stderr.
     ///
-    /// The desktop app sets this for two reasons: nobody is looking at a
-    /// console, and the window is fed the same session through
-    /// [`serve_with`]'s observer. Errors still go to stderr, because a missing
-    /// console is not a reason to hide a failure.
+    /// The desktop app sets this for two reasons: nobody is looking at a console,
+    /// and the window is fed the same session through [`serve_with`]'s observer.
+    /// A ground station that opens a console window and scrolls parse errors is
+    /// worse than one that keeps the same information in its status bar. Errors
+    /// that stop the app entirely are still reported through Tauri's commands.
     pub quiet: bool,
     /// Stop after this many valid frames. Zero means run until Ctrl-C.
     pub max_frames: u64,
@@ -232,7 +233,13 @@ fn process_datagram(datagram: &[u8], cfg: &LiveConfig, session: &mut Session) {
                         if !cfg.quiet && !cfg.snapshot {
                             print_frame(&frame, ordinal, None, &session.telemetry);
                         }
-                        eprintln!("  ! {err}");
+                        // A payload error is useful in the CLI, which is
+                        // reading frames one by one. In the desktop app the
+                        // same information is in the status bar, and printing
+                        // it would spam a console nobody asked for.
+                        if !cfg.quiet {
+                            eprintln!("  ! {err}");
+                        }
                     }
                 }
 
@@ -243,7 +250,12 @@ fn process_datagram(datagram: &[u8], cfg: &LiveConfig, session: &mut Session) {
             }
             Err(err) => {
                 classify(&err, &mut session.link);
-                eprintln!("  ! {err}");
+                // Unknown message ids are normal on a real link: an autopilot
+                // streams dozens of types this decoder does not track. They are
+                // counted and shown in the status bar; only the CLI prints them.
+                if !cfg.quiet {
+                    eprintln!("  ! {err}");
+                }
                 // A bad frame tells us nothing about where the next one begins,
                 // so we stop inspecting this datagram instead of guessing. A
                 // resynchronising byte scanner is a later refinement, not

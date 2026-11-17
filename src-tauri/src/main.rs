@@ -3,11 +3,14 @@
 //! Kept to four lines on purpose: everything testable lives in the library, and
 //! everything about the window lives in `tauri.conf.json` and `../ui`.
 //!
-//! In a release build `windows_subsystem = "windows"` prevents a console window
-//! from appearing behind the dashboard. In a debug build the console stays, so
-//! the `eprintln!` messages from the receive loop are visible while developing.
+//! On Windows the executable is a GUI-subsystem binary in **every** build.
+//! `windows_subsystem = "windows"` is what stops the operating system from
+//! creating a console window behind the dashboard. It used to be limited to
+//! release builds so debug runs could show `eprintln!` output; that is no longer
+//! useful now that the window is verified through its DOM, and an extra black
+//! terminal next to the app is confusing. Diagnostics belong in the dashboard.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
     if let Err(err) = mavscope_app::run() {

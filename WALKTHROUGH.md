@@ -822,8 +822,10 @@ has no filesystem, shell, HTTP or clipboard access.
 cargo run --release --bin mavscope-app
 ```
 
-The window opens and starts listening on UDP `14550` immediately. In a second
-terminal send it live frames:
+The window opens and starts listening on UDP `14550` immediately. It is a
+GUI-subsystem executable in both debug and release builds, so no black terminal
+opens alongside it; parser diagnostics stay in the CLI where they are useful. In
+a second terminal send it live frames:
 
 ```powershell
 cargo run --release --bin mavscope -- mock --rate 20

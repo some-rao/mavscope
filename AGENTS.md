@@ -117,7 +117,9 @@ Recorded so future sessions do not "fix" them by accident:
   `link::open_live` binds the socket, `link::serve_with` runs the one receive
   loop and calls `on_update(&Session)` after every datagram. Terminal mode passes
   a no-op observer; the app passes one that throttles events to 50 ms and emits a
-  `SessionView`. `LiveConfig.quiet` suppresses stdout while keeping stderr.
+  `SessionView`. `LiveConfig.quiet` suppresses stdout **and** per-frame stderr;
+  the CLI keeps both. The desktop binary is GUI-subsystem in debug builds too,
+  so opening it never creates a console window.
 - **Tauri window sizes are physical pixels.** CSS sizes are logical pixels, so
   on a scaled display a 1200px window is only ~740 CSS px wide. The config uses
   1800x1000 with compact and stacked CSS breakpoints, and the page scrolls as a
@@ -126,6 +128,11 @@ Recorded so future sessions do not "fix" them by accident:
 - **Stopping the receiver aborts and awaits the task.** A bare `abort()` is not
   enough: the socket is only released once the task reaches an await point. The
   stop command awaits the handle so a restart on the same port cannot fail.
+- **Unknown message ids are normal, not a fault to print.** An autopilot streams
+  many message types outside the seven this decoder tracks. They are counted in
+  `LinkStats::unknown_msgid` and shown in the window's status bar. Only the CLI
+  prints `unknown message id N (checksum not verified)`; the app's `quiet` mode
+  silences it so no console scrolls with diagnostics nobody is reading.
 - **Phase 3 is a cross-check, not a replacement.** `messages::manual` decodes
   `HEARTBEAT` (id 0) and `GPS_RAW_INT` (id 24) from the raw payload bytes. The
   production path takes the **numeric** fields from that parser and only the

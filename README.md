@@ -239,7 +239,9 @@ cargo run --release --bin mavscope-app
 ```
 
 The window begins listening on UDP `14550` as soon as it opens, so a running SITL
-or mock sender is picked up immediately. The port field and the **Listen** /
+or mock sender is picked up immediately. It is a GUI executable in both debug and
+release builds, so no console window appears beside it; parser diagnostics such
+as `unknown message id ...` stay in the CLI. The port field and the **Listen** /
 **Stop** buttons control the receiver; **Stop** frees the port, and **Listen**
 binds it again. The status pill reports `live`, `listening` (no data yet) or
 `idle` (no update for N seconds), so a silent link is visible rather than looking
