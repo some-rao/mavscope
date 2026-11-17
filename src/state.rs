@@ -294,6 +294,20 @@ pub struct TelemetryState {
     pub sys_status: Option<Stamped<SysStatusState>>,
     /// Per-type message counters.
     pub counts: MessageCounts,
+    /// Frames that both the hand-written parser and the `mavlink` crate decoded.
+    ///
+    /// Only `HEARTBEAT` and `GPS_RAW_INT` are decoded twice, so this counts
+    /// those two message types and nothing else. Exposed so a demo can show a
+    /// non-zero, verifiable number rather than an unqualified claim.
+    pub cross_checks: u64,
+    /// How many of those comparisons disagreed.
+    ///
+    /// Zero is the only acceptable value. A non-zero count means the two
+    /// implementations read the same bytes differently, which is a bug in one of
+    /// them and must be investigated, not averaged away.
+    pub cross_check_failures: u64,
+    /// The field that disagreed most recently, if any ever has.
+    pub last_mismatch: Option<&'static str>,
 }
 
 impl TelemetryState {
@@ -460,6 +474,15 @@ impl Session {
             telemetry.counts.tracked_total(),
             telemetry.counts.other
         ));
+        // A visible, non-zero check count is the point of the hand-written
+        // parser: it turns "I trust the library" into a number you can watch.
+        out.push_str(&format!(
+            "| verify    {} hand-parsed frames checked  ({} mismatches)\n",
+            telemetry.cross_checks, telemetry.cross_check_failures
+        ));
+        if let Some(field) = telemetry.last_mismatch {
+            out.push_str(&format!("| mismatch  {field} (hand parser vs crate)\n"));
+        }
         out.push_str(&format!(
             "| link      {} frames  {} crc errors  {} decode errors  {} unknown  newest {age}\n",
             self.link.frames,

@@ -17,6 +17,15 @@
 //! The envelope stays hand-written, because that is the part the project exists
 //! to demonstrate.
 //!
+//! # The hand-written check
+//!
+//! `HEARTBEAT` (id 0) and `GPS_RAW_INT` (id 24) are *also* decoded by hand in
+//! [`manual`], at documented byte offsets. The running program uses the numeric
+//! fields from that parser and takes only the enumeration *names* from the
+//! crate, then compares the two implementations on every one of those frames. A
+//! disagreement increments a counter that the snapshot displays, so a bug or a
+//! dialect change cannot pass unnoticed.
+//!
 //! # Normalising units
 //!
 //! The wire format is built for a narrow radio link, not for humans: latitude is
@@ -30,7 +39,7 @@
 //! taken on trust.
 
 use mavlink::dialects::common::{
-    GpsFixType, MavAutopilot, MavMessage, MavModeFlag, MavType, ATTITUDE_DATA, BATTERY_STATUS_DATA,
+    GpsFixType, MavAutopilot, MavMessage, MavType, ATTITUDE_DATA, BATTERY_STATUS_DATA,
     GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, HEARTBEAT_DATA, SYS_STATUS_DATA, VFR_HUD_DATA,
 };
 use mavlink::{MavlinkVersion, Message};
@@ -39,6 +48,213 @@ use crate::state::{
     AttitudeState, BatteryState, GlobalPositionState, GpsState, HeartbeatState, Stamped,
     SysStatusState, TelemetryState, VfrHudState,
 };
+
+/// Hand-written payload decoders for the two messages this project exists to
+/// explain.
+///
+/// # Why a second implementation
+///
+/// The `mavlink` crate is generated from the official XML, so it is the right
+/// tool for volume. But it is also a black box: if it silently read the wrong
+/// offset, nothing here would notice. This module reads the same bytes with
+/// open-coded offsets, and [`crate::messages::decode`] compares the two on every
+/// frame it receives. Two independent implementations agreeing is weak
+/// evidence; two disagreeing is conclusive evidence that one is wrong.
+///
+/// # The bytes
+///
+/// Every offset below is from the first payload byte, and the field order is the
+/// *wire* order, not the XML order. MAVLink sorts payload fields by descending
+/// width before serialising, which is why `custom_mode` (four bytes) comes
+/// before the five one-byte fields in `HEARTBEAT` even though the definition
+/// lists `type` first.
+///
+/// # Truncation
+///
+/// MAVLink 2 drops trailing zero bytes, so a short payload is not an error - a
+/// missing byte means that field was zero. [`array`] therefore zero-pads rather
+/// than indexing out of bounds, which is exactly what the specification
+/// requires of a receiver.
+pub mod manual {
+    /// Length of the `HEARTBEAT` payload, in bytes. `HEARTBEAT` has no v2
+    /// extension fields, so this is also its full length.
+    pub const HEARTBEAT_LEN: usize = 9;
+
+    /// Length of the `GPS_RAW_INT` core payload, in bytes.
+    ///
+    /// MAVLink 2 defines six extension fields (`alt_ellipsoid`, `h_acc`,
+    /// `v_acc`, `vel_acc`, `hdg_acc`, `yaw`) after byte 30. They are optional
+    /// and unused by this build, so anything past this offset is ignored.
+    pub const GPS_RAW_INT_LEN: usize = 30;
+
+    /// Bit 7 of `base_mode`: `MAV_MODE_FLAG_SAFETY_ARMED`, numeric value 128.
+    ///
+    /// Arming is a *bit*, not a field and not an equality test: bits 0-6
+    /// describe entirely unrelated properties such as manual control and
+    /// stabilisation, so testing `base_mode == 128` would report a disarmed but
+    /// manually controlled vehicle as armed.
+    pub const BASE_MODE_SAFETY_ARMED: u8 = 0x80;
+
+    /// Copy `N` bytes starting at `offset`, zero-padding the tail.
+    ///
+    /// This is the whole trick behind tolerating a truncated payload without a
+    /// single bounds check at the call sites. `offset` may even be past the end
+    /// of the buffer, which is what an entirely empty payload looks like.
+    fn array<const N: usize>(payload: &[u8], offset: usize) -> [u8; N] {
+        let mut out = [0u8; N];
+        if offset < payload.len() {
+            let available = (payload.len() - offset).min(N);
+            out[..available].copy_from_slice(&payload[offset..offset + available]);
+        }
+        out
+    }
+
+    /// `HEARTBEAT` (message id 0, `crc_extra` 50) as it appears on the wire.
+    ///
+    /// ```text
+    /// offset  size  field            unit
+    /// ------  ----  ---------------  ------------------------------------
+    ///   0..4     4  custom_mode      autopilot-specific mode number
+    ///      4     1  type             MAV_TYPE vehicle class
+    ///      5     1  autopilot        MAV_AUTOPILOT family
+    ///      6     1  base_mode        bitmask, bit 7 = safety armed
+    ///      7     1  system_status    MAV_STATE health
+    ///      8     1  mavlink_version  protocol version, normally 3
+    /// ```
+    ///
+    /// The three enumeration bytes are kept as raw numbers here. Turning them
+    /// into names is the crate's job; this struct exists to prove the *offsets*
+    /// and the *layout*, which is the part a hand-written parser can get wrong.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Heartbeat {
+        /// Autopilot-specific mode number, e.g. 5 = ArduCopter `LOITER`.
+        pub custom_mode: u32,
+        /// Vehicle class, e.g. 2 = quadrotor.
+        pub vehicle_type: u8,
+        /// Autopilot family, e.g. 3 = ArduPilot.
+        pub autopilot: u8,
+        /// Mode bitmask; bit 7 is the safety-armed flag.
+        pub base_mode: u8,
+        /// Vehicle health, e.g. 4 = active.
+        pub system_status: u8,
+        /// MAVLink protocol version the sender speaks, normally 3.
+        pub mavlink_version: u8,
+    }
+
+    impl Heartbeat {
+        /// Whether the motors are enabled.
+        pub fn is_armed(&self) -> bool {
+            self.base_mode & BASE_MODE_SAFETY_ARMED != 0
+        }
+    }
+
+    /// Read `payload` as a `HEARTBEAT`.
+    ///
+    /// Never fails: a short payload is zero-padded, as MAVLink 2 permits.
+    pub fn parse_heartbeat(payload: &[u8]) -> Heartbeat {
+        Heartbeat {
+            // `from_le_bytes` on a fixed-size array is the idiom for a
+            // fixed-width field: no slicing, no length check, no panicking path.
+            custom_mode: u32::from_le_bytes(array::<4>(payload, 0)),
+            vehicle_type: array::<1>(payload, 4)[0],
+            autopilot: array::<1>(payload, 5)[0],
+            base_mode: array::<1>(payload, 6)[0],
+            system_status: array::<1>(payload, 7)[0],
+            mavlink_version: array::<1>(payload, 8)[0],
+        }
+    }
+
+    /// `GPS_RAW_INT` (message id 24, `crc_extra` 24) as it appears on the wire.
+    ///
+    /// ```text
+    /// offset  size  field               unit
+    /// ------  ----  ------------------  ---------------------------------
+    ///   0..8     8  time_usec           microseconds since the Unix epoch
+    ///   8..12    4  lat                 degrees * 1e7, signed
+    ///  12..16    4  lon                 degrees * 1e7, signed
+    ///  16..20    4  alt                 millimetres above mean sea level
+    ///  20..22    2  eph                 horizontal dilution * 100
+    ///  22..24    2  epv                 vertical dilution * 100
+    ///  24..26    2  vel                 ground speed, centimetres/second
+    ///  26..28    2  cog                 course over ground, centidegrees
+    ///     28     1  fix_type            GPS_FIX_TYPE quality
+    ///     29     1  satellites_visible  satellites used in the solution
+    /// ```
+    ///
+    /// Field widths come first because MAVLink reorders by width; note that
+    /// `fix_type` and `satellites_visible` sit *after* the two-byte fields even
+    /// though they are one byte each.
+    ///
+    /// The raw integers are stored exactly as transmitted. Scaling to degrees
+    /// and metres is done by the accessors, so the values can be compared with
+    /// the crate's integers without any floating-point tolerance.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct GpsRawInt {
+        /// GPS time in microseconds since the Unix epoch, or 0 if unknown.
+        pub time_usec: u64,
+        /// Latitude in degrees times 1e7.
+        pub lat_e7: i32,
+        /// Longitude in degrees times 1e7.
+        pub lon_e7: i32,
+        /// Altitude above mean sea level in millimetres.
+        pub alt_mm: i32,
+        /// Horizontal dilution of precision times 100.
+        pub eph: u16,
+        /// Vertical dilution of precision times 100.
+        pub epv: u16,
+        /// Ground speed in centimetres per second.
+        pub vel_cms: u16,
+        /// Course over ground in centidegrees.
+        pub cog_cdeg: u16,
+        /// Fix quality, 0..=8 in the `GPS_FIX_TYPE` enumeration.
+        pub fix_type: u8,
+        /// Number of satellites used in the solution.
+        pub satellites_visible: u8,
+    }
+
+    impl GpsRawInt {
+        /// Latitude in degrees.
+        pub fn lat_deg(&self) -> f64 {
+            f64::from(self.lat_e7) / 1e7
+        }
+
+        /// Longitude in degrees.
+        pub fn lon_deg(&self) -> f64 {
+            f64::from(self.lon_e7) / 1e7
+        }
+
+        /// Altitude in metres above mean sea level.
+        pub fn alt_m(&self) -> f64 {
+            f64::from(self.alt_mm) / 1000.0
+        }
+
+        /// Horizontal dilution of precision, or `None` when not estimated.
+        ///
+        /// `UINT16_MAX` is the "unknown" sentinel. Scaling it would produce
+        /// 655.35, a perfectly plausible-looking but fictional dilution.
+        pub fn hdop(&self) -> Option<f64> {
+            (self.eph != u16::MAX).then(|| f64::from(self.eph) / 100.0)
+        }
+    }
+
+    /// Read `payload` as a `GPS_RAW_INT`, ignoring any v2 extension fields.
+    ///
+    /// Never fails: a short payload is zero-padded, as MAVLink 2 permits.
+    pub fn parse_gps_raw_int(payload: &[u8]) -> GpsRawInt {
+        GpsRawInt {
+            time_usec: u64::from_le_bytes(array::<8>(payload, 0)),
+            lat_e7: i32::from_le_bytes(array::<4>(payload, 8)),
+            lon_e7: i32::from_le_bytes(array::<4>(payload, 12)),
+            alt_mm: i32::from_le_bytes(array::<4>(payload, 16)),
+            eph: u16::from_le_bytes(array::<2>(payload, 20)),
+            epv: u16::from_le_bytes(array::<2>(payload, 22)),
+            vel_cms: u16::from_le_bytes(array::<2>(payload, 24)),
+            cog_cdeg: u16::from_le_bytes(array::<2>(payload, 26)),
+            fix_type: array::<1>(payload, 28)[0],
+            satellites_visible: array::<1>(payload, 29)[0],
+        }
+    }
+}
 
 /// Which tracked message a payload turned out to be.
 ///
@@ -243,7 +459,11 @@ pub fn decode(
 
     match message {
         MavMessage::HEARTBEAT(data) => {
-            state.heartbeat = Some(Stamped::now(heartbeat_state(data)));
+            // `payload` here is the wire bytes, not the crate's re-encoded
+            // struct, so this really is a second opinion on the same input.
+            let hand = manual::parse_heartbeat(payload);
+            record_cross_check(state, heartbeat_mismatch(&hand, &data));
+            state.heartbeat = Some(Stamped::now(heartbeat_state(&data, &hand)));
             state.counts.heartbeat += 1;
             Ok(Decoded::Heartbeat)
         }
@@ -253,7 +473,9 @@ pub fn decode(
             Ok(Decoded::SysStatus)
         }
         MavMessage::GPS_RAW_INT(data) => {
-            state.gps = Some(Stamped::now(gps_state(data)));
+            let hand = manual::parse_gps_raw_int(payload);
+            record_cross_check(state, gps_mismatch(&hand, &data));
+            state.gps = Some(Stamped::now(gps_state(&data, &hand)));
             state.counts.gps_raw_int += 1;
             Ok(Decoded::GpsRawInt)
         }
@@ -284,27 +506,101 @@ pub fn decode(
     }
 }
 
+/// Record the outcome of one hand-parser-versus-crate comparison.
+///
+/// Kept as a separate function so the two message arms above read as one line
+/// each, and so the "what counts as a check" rule lives in exactly one place.
+fn record_cross_check(state: &mut TelemetryState, mismatch: Option<&'static str>) {
+    state.cross_checks += 1;
+    if let Some(field) = mismatch {
+        state.cross_check_failures += 1;
+        state.last_mismatch = Some(field);
+    }
+}
+
+/// Compare the hand-parsed `HEARTBEAT` with the crate's view of the same bytes.
+///
+/// Returns the name of the first field that disagrees. Only the numeric fields
+/// are comparable: the crate exposes `mavtype`, `autopilot` and
+/// `system_status` solely as enums with no numeric accessor, and adding a
+/// dependency just to recover their numbers would be a poor trade. Those three
+/// bytes are pinned to known values by the byte-vector tests instead.
+fn heartbeat_mismatch(hand: &manual::Heartbeat, wire: &HEARTBEAT_DATA) -> Option<&'static str> {
+    if hand.custom_mode != wire.custom_mode {
+        return Some("HEARTBEAT.custom_mode");
+    }
+    if hand.base_mode != wire.base_mode.bits() {
+        return Some("HEARTBEAT.base_mode");
+    }
+    if hand.mavlink_version != wire.mavlink_version {
+        return Some("HEARTBEAT.mavlink_version");
+    }
+    None
+}
+
+/// Compare the hand-parsed `GPS_RAW_INT` with the crate's view of the same
+/// bytes.
+///
+/// Unlike `HEARTBEAT`, every field of this message is comparable: the fix type
+/// is translated back to its number by [`gps_fix_number`], and the remaining
+/// fields are plain integers.
+fn gps_mismatch(hand: &manual::GpsRawInt, wire: &GPS_RAW_INT_DATA) -> Option<&'static str> {
+    if hand.time_usec != wire.time_usec {
+        return Some("GPS_RAW_INT.time_usec");
+    }
+    if hand.lat_e7 != wire.lat {
+        return Some("GPS_RAW_INT.lat");
+    }
+    if hand.lon_e7 != wire.lon {
+        return Some("GPS_RAW_INT.lon");
+    }
+    if hand.alt_mm != wire.alt {
+        return Some("GPS_RAW_INT.alt");
+    }
+    if hand.eph != wire.eph {
+        return Some("GPS_RAW_INT.eph");
+    }
+    if hand.epv != wire.epv {
+        return Some("GPS_RAW_INT.epv");
+    }
+    if hand.vel_cms != wire.vel {
+        return Some("GPS_RAW_INT.vel");
+    }
+    if hand.cog_cdeg != wire.cog {
+        return Some("GPS_RAW_INT.cog");
+    }
+    if hand.fix_type != gps_fix_number(wire.fix_type) {
+        return Some("GPS_RAW_INT.fix_type");
+    }
+    if hand.satellites_visible != wire.satellites_visible {
+        return Some("GPS_RAW_INT.satellites_visible");
+    }
+    None
+}
+
 /// `HEARTBEAT` (message id 0), nine bytes:
 /// `custom_mode u32`, `type u8`, `autopilot u8`, `base_mode u8`,
 /// `system_status u8`, `mavlink_version u8`.
-fn heartbeat_state(data: HEARTBEAT_DATA) -> HeartbeatState {
-    // Arming is not a separate field. It is bit 7 of `base_mode`
-    // (`MAV_MODE_FLAG_SAFETY_ARMED`, 0x80), so it is a bit test, not an equality
-    // test: the other seven bits describe entirely different things.
-    let armed = data
-        .base_mode
-        .contains(MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED);
-
+///
+/// The numbers come from the hand-written parser and only the enumeration
+/// *names* come from the crate. If the two ever disagree, [`decode`] has
+/// already recorded it as a cross-check failure before this runs, and the
+/// snapshot shows the disagreement next to the values.
+fn heartbeat_state(data: &HEARTBEAT_DATA, hand: &manual::Heartbeat) -> HeartbeatState {
     HeartbeatState {
         // Debug-formatting the generated enum gives `MAV_TYPE_QUADROTOR`; the
         // prefix is removed only for readability. The names themselves come
         // from the dialect, not from a hand-written table.
         vehicle_type: short_enum_name(&data.mavtype, "MAV_TYPE_"),
         autopilot: short_enum_name(&data.autopilot, "MAV_AUTOPILOT_"),
-        armed,
-        base_mode: data.base_mode.bits(),
-        custom_mode: data.custom_mode,
-        mode: mode_name(data.autopilot, data.mavtype, data.custom_mode),
+        // Arming is not a separate field. It is bit 7 of `base_mode`
+        // (`MAV_MODE_FLAG_SAFETY_ARMED`, 0x80), so it is a bit test, not an
+        // equality test: the other seven bits describe entirely different
+        // things.
+        armed: hand.is_armed(),
+        base_mode: hand.base_mode,
+        custom_mode: hand.custom_mode,
+        mode: mode_name(data.autopilot, data.mavtype, hand.custom_mode),
         system_status: short_enum_name(&data.system_status, "MAV_STATE_"),
     }
 }
@@ -331,15 +627,18 @@ fn sys_status_state(data: SYS_STATUS_DATA) -> SysStatusState {
 /// horizontal dilution of precision times 100 - smaller is better. `eph` is
 /// `UINT16_MAX` when the receiver cannot estimate it, which is different from a
 /// poor (large) value and must stay `None` rather than becoming 655.35.
-fn gps_state(data: GPS_RAW_INT_DATA) -> GpsState {
+///
+/// As with `HEARTBEAT`, the values come from the hand-written parser; the crate
+/// supplies only the fix-quality name.
+fn gps_state(data: &GPS_RAW_INT_DATA, hand: &manual::GpsRawInt) -> GpsState {
     GpsState {
         fix: short_enum_name(&data.fix_type, "GPS_FIX_TYPE_"),
-        fix_raw: gps_fix_number(data.fix_type),
-        satellites: data.satellites_visible,
-        lat_deg: f64::from(data.lat) / 1e7,
-        lon_deg: f64::from(data.lon) / 1e7,
-        alt_m: f64::from(data.alt) / 1000.0,
-        hdop: (data.eph != u16::MAX).then(|| f64::from(data.eph) / 100.0),
+        fix_raw: hand.fix_type,
+        satellites: hand.satellites_visible,
+        lat_deg: hand.lat_deg(),
+        lon_deg: hand.lon_deg(),
+        alt_m: hand.alt_m(),
+        hdop: hand.hdop(),
     }
 }
 
@@ -525,7 +824,7 @@ fn show(value: Option<f64>, decimals: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mavlink::dialects::common::{MavBatteryFunction, MavBatteryType, MavState};
+    use mavlink::dialects::common::{MavBatteryFunction, MavBatteryType, MavModeFlag, MavState};
 
     /// Serialise a message to a bare payload, which is what `decode` consumes.
     ///
@@ -639,6 +938,75 @@ mod tests {
         }
         let (_, state) = decode_one(message);
         assert_eq!(state.gps.expect("stored").value.hdop, None);
+    }
+
+    #[test]
+    fn a_disagreeing_hand_parse_is_named() {
+        // The cross-check is only worth having if it can fail. Feed the
+        // comparison a hand parse that is deliberately wrong and confirm the
+        // offending field is reported rather than averaged away.
+        let (msgid, bytes) = payload_of(heartbeat());
+        let wire = match MavMessage::parse(MavlinkVersion::V2, msgid, &bytes).expect("fixture") {
+            MavMessage::HEARTBEAT(data) => data,
+            other => panic!("expected HEARTBEAT, got {other:?}"),
+        };
+
+        let hand = manual::parse_heartbeat(&bytes);
+        assert_eq!(heartbeat_mismatch(&hand, &wire), None, "agree on the wire");
+
+        let wrong_mode = manual::Heartbeat {
+            custom_mode: hand.custom_mode + 1,
+            ..hand
+        };
+        assert_eq!(
+            heartbeat_mismatch(&wrong_mode, &wire),
+            Some("HEARTBEAT.custom_mode")
+        );
+
+        let wrong_flags = manual::Heartbeat {
+            base_mode: 0x7F,
+            ..hand
+        };
+        assert_eq!(
+            heartbeat_mismatch(&wrong_flags, &wire),
+            Some("HEARTBEAT.base_mode")
+        );
+
+        let wrong_version = manual::Heartbeat {
+            mavlink_version: 9,
+            ..hand
+        };
+        assert_eq!(
+            heartbeat_mismatch(&wrong_version, &wire),
+            Some("HEARTBEAT.mavlink_version")
+        );
+    }
+
+    #[test]
+    fn a_disagreeing_gps_parse_is_named() {
+        let (msgid, bytes) = payload_of(gps());
+        let wire = match MavMessage::parse(MavlinkVersion::V2, msgid, &bytes).expect("fixture") {
+            MavMessage::GPS_RAW_INT(data) => data,
+            other => panic!("expected GPS_RAW_INT, got {other:?}"),
+        };
+
+        let hand = manual::parse_gps_raw_int(&bytes);
+        assert_eq!(gps_mismatch(&hand, &wire), None, "agree on the wire");
+
+        let wrong_lat = manual::GpsRawInt {
+            lat_e7: hand.lat_e7 + 1,
+            ..hand
+        };
+        assert_eq!(gps_mismatch(&wrong_lat, &wire), Some("GPS_RAW_INT.lat"));
+
+        let wrong_sats = manual::GpsRawInt {
+            satellites_visible: 3,
+            ..hand
+        };
+        assert_eq!(
+            gps_mismatch(&wrong_sats, &wire),
+            Some("GPS_RAW_INT.satellites_visible")
+        );
     }
 
     #[test]

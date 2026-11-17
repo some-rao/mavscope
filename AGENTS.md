@@ -58,7 +58,7 @@ Rust edition 2021, stable toolchain, `tokio` for async.
 - **2 Decode core messages** - `mavlink` crate into `TelemetryState`, one-second
   text snapshot, `--snapshot` mode. **Done.**
 - **3 Hand-rolled parser** - byte-level v2 parser, CRC-16/MCRF4XX with CRC extra,
-  `HEARTBEAT` and `GPS_RAW_INT` decoded manually, byte-vector fixtures.
+  `HEARTBEAT` and `GPS_RAW_INT` decoded manually, byte-vector fixtures. **Done.**
 - **4 Tauri desktop dashboard** - Tauri 2.0 window, artificial horizon, `--` for
   missing data, live values pushed from the receive loop. The Phase 2 text
   snapshot stays as the headless mode.
@@ -103,6 +103,18 @@ Recorded so future sessions do not "fix" them by accident:
   `ratatui`/`crossterm` are no longer planned. The Tauri app lives in
   `src-tauri/` and depends on the `mavscope` library by path, so there is still
   one decoder, not two.
+- **Phase 3 is a cross-check, not a replacement.** `messages::manual` decodes
+  `HEARTBEAT` (id 0) and `GPS_RAW_INT` (id 24) from the raw payload bytes. The
+  production path takes the **numeric** fields from that parser and only the
+  **enumeration names** from the crate, then compares the two on every such
+  frame (`TelemetryState::cross_checks` / `cross_check_failures`). Do not
+  "simplify" this by deleting one implementation: the second one is the whole
+  point of the phase, and the snapshot's `verify` line is the evidence. Do not
+  move payload parsing into `frames.rs` either - that module stays envelope-only.
+  `HEARTBEAT` compares only numeric fields (`custom_mode`, `base_mode.bits()`,
+  `mavlink_version`), because `mavtype`/`autopilot`/`system_status` have no
+  numeric accessor in the crate and adding `num-traits` was not worth it; those
+  three bytes are pinned by the fixtures in `tests/parser_vectors.rs`.
 - **The mock sender carries real values and is deterministic.** Its flight
   profile is a pure function of the lap number: lap zero is exactly the
   documented constants (so tests can assert them), later laps bank and climb (so
@@ -152,9 +164,9 @@ recalled from memory. If a value is ever added, cite the same source.
   installed but daemon stopped, `pymavlink` absent.
 - Because of that, Phases 1-5 are developed against the mock sender; SITL is
   verified opportunistically and any gap is reported, not papered over.
-- **SITL remains unverified as of Phase 2.** The Docker daemon is not running on
+- **SITL remains unverified as of Phase 3.** The Docker daemon is not running on
   this machine, so `README.md` marks the SITL commands as documented-but-untested.
-  Everything claimed for Phases 1-2 was demonstrated against the built-in mock
+  Everything claimed for Phases 1-3 was demonstrated against the built-in mock
   sender over a real UDP socket. Do not present SITL as verified until a real
   session against `sim_vehicle.py` has happened.
 - Windows has no `--network host` for Docker, so SITL ports must be published

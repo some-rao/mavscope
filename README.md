@@ -12,12 +12,13 @@ It is built to be read as well as run: the wire format is hand-parsed and
 documented byte by byte, so the protocol knowledge is visible in the code rather
 than hidden inside a library.
 
-**Status: Phase 2 of 6 (decoding the core telemetry message set).** The decoder
-receives MAVLink v2 frames over UDP, validates them, decodes the seven core
-messages into live flight state, and can display that state as a one-second text
-snapshot. The hand-written byte-level parser for `HEARTBEAT` and `GPS_RAW_INT` is
-Phase 3. Each phase is delivered and reviewed separately; see `WALKTHROUGH.md`
-for what each phase contains and how to explain it.
+**Status: Phase 3 of 6 (hand-written payload parser and cross-check).** The
+decoder receives MAVLink v2 frames over UDP, validates them, decodes the seven
+core messages into live flight state, and can display that state as a one-second
+text snapshot. `HEARTBEAT` and `GPS_RAW_INT` are also decoded a second time, by
+hand, at documented byte offsets, and the two implementations are compared on
+every one of those frames. Each phase is delivered and reviewed separately; see
+`WALKTHROUGH.md` for what each phase contains and how to explain it.
 
 **New to drones?** Read `LEARNING.md` first - it is a reading path matched to
 this project, with a one-week plan and the vocabulary an interviewer will use.
@@ -30,8 +31,8 @@ this project, with a one-week plan and the vocabulary an interviewer will use.
 | --- | --- | --- |
 | Receive MAVLink over UDP, count packets and CRC errors | 1 | done |
 | Decode the core telemetry message set into live state | 2 | done |
-| Hand-rolled frame parser (magic, CRC-16/MCRF4XX, CRC extra) | 3 | next |
-| Desktop dashboard (Tauri 2.0) with attitude indicator and link stats | 4 | |
+| Hand-written `HEARTBEAT` / `GPS_RAW_INT` decoders, cross-checked live | 3 | done |
+| Desktop dashboard (Tauri 2.0) with attitude indicator and link stats | 4 | next |
 | JSONL logging and timed replay | 5 | |
 | Alerts and geofence warnings | 6 (stretch) | |
 
@@ -190,6 +191,7 @@ session ends with the final flight state and a reconciliation:
 | airspeed  12.0 m/s  ground 11.5 m/s  climb +0.3 m/s  thr 55 %
 | battery   12.3 V  8.1 A  75 %
 | messages  14 decoded  (0 other)
+| verify    4 hand-parsed frames checked  (0 mismatches)
 | link      14 frames  0 crc errors  0 decode errors  0 unknown  newest 0.0 s
 +-------------------------------------------------------------------------------
 
@@ -230,9 +232,11 @@ Ctrl-C stops the listener cleanly and prints the final state and summary.
 ## Decoded message set
 
 Definitions come from the official MAVLink **common** dialect, not from memory.
-All seven are decoded in Phase 2 through the generated `mavlink` crate; Phase 3
-adds a hand-written byte-level decoder for the first two as an independent
-cross-check on that crate.
+All seven are decoded through the generated `mavlink` crate. `HEARTBEAT` and
+`GPS_RAW_INT` are additionally decoded by hand in `messages::manual`, at
+documented byte offsets; the running program takes its numbers from that parser,
+takes only the enumeration names from the crate, and compares the two on every
+such frame. The snapshot's `verify` line counts those comparisons.
 
 | Message | ID | What MavScope uses it for |
 | --- | --- | --- |
@@ -269,12 +273,13 @@ mavscope/
     main.rs        process entry point and CLI dispatch
     link.rs        UDP bind, receive loop, mock sender   (Phase 1, done)
     frames.rs      MAVLink v2 envelope parsing and CRC  (Phase 1, done)
-    messages.rs    payload decoding into flight state    (Phase 2, done)
+    messages.rs    payload decoding, hand-written check   (Phase 2-3, done)
     state.rs       LinkStats and TelemetryState          (Phase 1-2, done)
     log.rs         JSONL write and replay               (Phase 5)
   src-tauri/       Tauri 2.0 desktop app                (Phase 4)
   tests/
-    live_capture.rs  mock sender -> real receiver, over a real socket
+    live_capture.rs   mock sender -> real receiver, over a real socket
+    parser_vectors.rs hand-written byte fixtures for HEARTBEAT and GPS_RAW_INT
   AGENTS.md        condensed brief for future sessions
   LEARNING.md      reading path for someone new to drones
   WALKTHROUGH.md   plain-language guide and interview prep

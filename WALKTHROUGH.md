@@ -531,13 +531,214 @@ that is the failure that gets people killed in real operations.
 
 ---
 
-## What comes next
+## Phase 3 - Hand-written payload parser
 
-**Phase 3 - hand-rolled payload parser.** Keep the `mavlink` crate, but add a
-byte-level decoder in `src/frames.rs` for `HEARTBEAT` (id 0) and `GPS_RAW_INT`
-(id 24): read each field at its documented offset, apply the scale factors by
-hand, and prove it agrees with the crate. Byte-vector fixtures come from real
-captures, so the two independent decoders can be compared on the same bytes.
+### What was built and why
+
+Phase 2 made the program useful. Phase 3 makes it *provable*. Three things landed:
+
+1. **`messages::manual`** - a self-contained module that decodes `HEARTBEAT`
+   (message id 0) and `GPS_RAW_INT` (id 24) straight from the payload bytes, with
+   every field offset written out and documented in a table.
+2. **A live cross-check** - the running program takes its numbers from that
+   hand-written parser, takes only the enumeration *names* from the `mavlink`
+   crate, and compares the two on every one of those frames. The snapshot gained
+   a `verify` line that counts the comparisons and any disagreements.
+3. **`tests/parser_vectors.rs`** - payloads written out as literal bytes, from
+   the documented layout rather than from the crate's encoder.
+
+No new dependency. The whole phase is standard library plus what was already
+there.
+
+The design decision worth understanding: this is not a rewrite that throws the
+crate away, and it is not a cosmetic duplicate that always agrees. It is a
+**differential test that runs in production**. Two independent implementations
+reading the same bytes is weak evidence when they agree and conclusive evidence
+when they do not.
+
+### Key concepts
+
+**The wire order is not the XML order.** This is the single most important thing
+Phase 3 teaches. A message definition lists fields in whatever order reads best,
+but MAVLink serialises them sorted by **descending width**. So `HEARTBEAT` is
+defined with `type` first, yet on the wire the four-byte `custom_mode` comes
+first:
+
+```text
+offset  size  field
+  0..4     4  custom_mode    u32, little-endian
+     4     1  type           u8
+     5     1  autopilot      u8
+     6     1  base_mode      u8
+     7     1  system_status  u8
+     8     1  mavlink_version u8
+```
+
+A parser written from the definition text, in reading order, gets every field
+wrong - and the values still look plausible. That is exactly the silent bug the
+byte table exists to prevent, and why the code cites the message id and CRC
+extra next to the layout.
+
+**`GPS_RAW_INT` shows the same rule again.** The two one-byte fields,
+`fix_type` and `satellites_visible`, sit *after* the two-byte fields:
+
+```text
+offset  size  field
+  0..8     8  time_usec           u64, microseconds
+  8..12    4  lat                 i32, degrees * 1e7, signed
+ 12..16    4  lon                 i32, degrees * 1e7, signed
+ 16..20    4  alt                 i32, millimetres, signed
+ 20..22    2  eph                 u16, horizontal dilution * 100
+ 22..24    2  epv                 u16, vertical dilution * 100
+ 24..26    2  vel                 u16, centimetres/second
+ 26..28    2  cog                 u16, centidegrees
+    28     1  fix_type            u8
+    29     1  satellites_visible  u8
+```
+
+**Truncation is not corruption.** MAVLink 2 drops trailing zero bytes before
+sending, so a short payload is perfectly legal - a missing byte means that field
+was zero. A hand parser that insists on a full-length payload would reject valid
+traffic, and one that indexes blindly would panic on it. The fix is one small
+helper, `array::<N>(payload, offset)`, which copies what is there and fills the
+rest with zeroes. Every field read goes through it, so there is no bounds
+arithmetic anywhere else.
+
+**Signedness is where a hand parser actually breaks.** Latitude, longitude and
+altitude are *signed* integers. Reading them as unsigned gives a latitude of
+about 395 degrees for Cape Town instead of -33.87. The test file carries a
+southern-hemisphere, below-sea-level fixture specifically to pin this.
+
+**Sentinels are not values.** `eph == 65535` means "this receiver cannot estimate
+HDOP", not "HDOP is 655". Scaled, that would be 655.35 - a plausible-looking
+number. The accessor `hdop()` returns `None` instead, and the display shows `--`.
+
+**Arming is a bit, not a field.** There is no `armed` field in `HEARTBEAT`. Bit 7
+of `base_mode` is `MAV_MODE_FLAG_SAFETY_ARMED` (0x80), and the other seven bits
+describe unrelated features. So the check is `base_mode & 0x80 != 0`, never
+`base_mode == 0x80`. The fixture that sets `base_mode = 0x81` and `0x7F` proves
+both directions.
+
+**Why compare integers, not floats.** The hand parser stores exactly what arrived
+(`lat_e7`, `alt_mm`, `eph`) and exposes `lat_deg()`/`alt_m()`/`hdop()` for
+display. The comparison is therefore `hand.lat_e7 == crate.lat` - an exact
+integer check. Comparing converted floats would need a tolerance, and a tolerance
+would quietly absorb exactly the kind of off-by-a-scale-factor bug the check
+exists to catch.
+
+**Where the crate still wins.** Enumeration names. Turning byte 3 into
+`ARDUPILOTMEGA` is a lookup table with dozens of entries that is generated from
+the official XML; retyping it would add risk without adding understanding. So
+the crate supplies names, the hand parser supplies numbers, and the numbers are
+what get compared. In `HEARTBEAT` the three enum bytes (`type`, `autopilot`,
+`system_status`) have no numeric accessor in the crate, so they are not compared
+live - they are pinned by the byte fixtures instead. `GPS_RAW_INT` is compared
+in full, because its fix type can be translated back to a number by a small
+exhaustive `match`.
+
+**What "0 mismatches" proves, and what it does not.** It proves the two
+implementations agree on every frame received. It does not prove either matches
+ArduPilot, because the mock sender and the crate share a code path. That is why
+the phase also has hand-typed byte vectors, and why the README still marks SITL
+as unverified on this machine.
+
+### How to run and demo it
+
+Terminal 1:
+
+```powershell
+cargo run --release -- live --snapshot
+```
+
+Terminal 2:
+
+```powershell
+cargo run --release -- mock --frames 700 --rate 200
+```
+
+The final block now contains:
+
+```text
+| messages  700 decoded  (0 other)
+| verify    200 hand-parsed frames checked  (0 mismatches)
+| link      700 frames  0 crc errors  0 decode errors  0 unknown  newest 0.0 s
+```
+
+Read that as: 700 frames arrived; 200 of them were `HEARTBEAT` or `GPS_RAW_INT`,
+so 200 frames were decoded twice by two separate implementations; the two
+implementations disagreed zero times. The ratio is not a coincidence - two of the
+seven messages in each mock lap are checked, so `verify` is two sevenths of
+`messages`.
+
+For the per-frame view, drop `--snapshot`:
+
+```powershell
+cargo run --release -- live --max-frames 14
+```
+
+and point at the `->` line under each `HEARTBEAT` and `GPS_RAW_INT` frame: those
+values now come from the hand-written parser, not the crate.
+
+The tests are the honest demonstration that the check can fail:
+
+```powershell
+cargo test
+```
+
+`a_disagreeing_hand_parse_is_named` deliberately corrupts one field of a correct
+hand parse and asserts the comparison names it. A cross-check that has never been
+seen to fail is not evidence. `tests/parser_vectors.rs` then pins the layout from
+the other direction: the byte vectors are written by hand, so a wrong offset in
+*both* decoders would still fail those tests.
+
+### Likely interview questions
+
+**1. You already use a generated MAVLink crate. Why write a parser by hand?**
+Two reasons. The first is understanding: reading a field at a documented offset
+is the only way to show you know the wire format rather than trusting a library.
+The second is verification: the crate is a black box, so a wrong offset inside it
+would be invisible. Now every `HEARTBEAT` and `GPS_RAW_INT` is decoded twice, by
+code that shares nothing, and a disagreement is a visible counter instead of a
+silent wrong number on the dashboard.
+
+**2. How do you know your byte offsets are right?**
+Three independent lines of evidence. The offsets are documented in a table next
+to the message id and CRC extra, taken from the official generated headers. The
+byte-vector tests write the payload out literally, including a negative
+coordinate and a below-sea-level altitude, so a signedness or ordering mistake
+fails a test rather than passing a round trip. And the live cross-check compares
+against the crate on every real frame. The remaining gap is ArduPilot itself: the
+mock sender shares the crate's encoder, so conformance still needs SITL, which is
+not yet verified here.
+
+**3. What breaks if you assume a payload is always the full declared length?**
+MAVLink 2 trims trailing zero bytes, so `ATTITUDE` often arrives 16 bytes long
+instead of 28, and a `HEARTBEAT` with an all-zero tail can be six. A strict length
+check would reject legal traffic - the receiver would look like it was dropping
+packets. This is why short payloads are zero-padded rather than rejected, and why
+"corrupt" and "short" are different error classes.
+
+**4. Why does the program take the numbers from the hand parser instead of the
+crate?**
+So that the hand parser is exercised in the real path rather than only in tests.
+If the display read the crate while the hand parser ran in a corner, a bug in the
+hand parser would never matter and the check would slowly rot. Reading from it
+means the visible numbers are the ones being verified - and only the enum names
+come from the crate, which is the one thing not worth retyping.
+
+**5. What does the `verify` line actually mean, and what would a non-zero count
+tell you?**
+It means N frames were decoded by both implementations and they agreed. A non-zero
+mismatch count would name the field that disagreed, for example
+`GPS_RAW_INT.lat`. That would mean one of the two readers is wrong: either the
+offset table, the scale factor, or the crate's own dialect version. The state also
+keeps `last_mismatch` so the failure is visible, not just counted - a ground
+station that quietly averages two disagreeing decoders is worse than one that
+refuses to guess.
+
+---
+
+## What comes next
 
 **Phase 4 - Tauri 2.0 desktop dashboard.** At the owner's request this replaces
 the originally briefed ratatui dashboard. The window lives in `src-tauri/` and
