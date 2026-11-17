@@ -11,10 +11,12 @@ It is built to be read as well as run: the wire format is hand-parsed and
 documented byte by byte, so the protocol knowledge is visible in the code rather
 than hidden inside a library.
 
-**Status: Phase 1 of 6 (UDP listener and raw frame parsing).** The decoder
-receives MAVLink v2 frames over UDP, validates them, and reports them; payload
-decoding is Phase 3. Each phase is delivered and reviewed separately; see
-`WALKTHROUGH.md` for what each phase contains and how to explain it.
+**Status: Phase 2 of 6 (decoding the core telemetry message set).** The decoder
+receives MAVLink v2 frames over UDP, validates them, decodes the seven core
+messages into live flight state, and can display that state as a one-second text
+snapshot. The hand-written byte-level parser for `HEARTBEAT` and `GPS_RAW_INT` is
+Phase 3. Each phase is delivered and reviewed separately; see `WALKTHROUGH.md`
+for what each phase contains and how to explain it.
 
 **New to drones?** Read `LEARNING.md` first - it is a reading path matched to
 this project, with a one-week plan and the vocabulary an interviewer will use.
@@ -26,8 +28,8 @@ this project, with a one-week plan and the vocabulary an interviewer will use.
 | Capability | Phase | State |
 | --- | --- | --- |
 | Receive MAVLink over UDP, count packets and CRC errors | 1 | done |
-| Decode the core telemetry message set into live state | 2 | next |
-| Hand-rolled frame parser (magic, CRC-16/MCRF4XX, CRC extra) | 3 | |
+| Decode the core telemetry message set into live state | 2 | done |
+| Hand-rolled frame parser (magic, CRC-16/MCRF4XX, CRC extra) | 3 | next |
 | Terminal dashboard with attitude indicator and link stats | 4 | |
 | JSONL logging and timed replay | 5 | |
 | Alerts and geofence warnings | 6 (stretch) | |
@@ -138,11 +140,15 @@ second consumer can listen without disturbing the built-in console:
 
 ### Option C — mock sender (always works)
 
-From Phase 1, `mavscope mock` emits valid MAVLink v2 `HEARTBEAT`, `GPS_RAW_INT`,
-`ATTITUDE`, `SYS_STATUS` and `BATTERY_STATUS` frames to
-`127.0.0.1:14550` with known, fixed values. This exists so development is never
-blocked on a SITL install, and so tests can assert exact expected values instead
-of "something arrived".
+`mavscope mock` emits valid MAVLink v2 `HEARTBEAT`, `SYS_STATUS`, `GPS_RAW_INT`,
+`ATTITUDE`, `GLOBAL_POSITION_INT`, `VFR_HUD` and `BATTERY_STATUS` frames to
+`127.0.0.1:14550`. It describes an armed ArduCopter quadrotor in `LOITER` over
+Bengaluru at 920 m, with 11 satellites, 12.3 V and 75 % battery. The first lap is
+exactly those constants and later laps add a gentle bank and climb, so tests can
+assert exact numbers while a live demo still moves.
+
+This exists so development is never blocked on a SITL install, and so the tests
+can assert expected values instead of "something arrived".
 
 ---
 
@@ -160,17 +166,34 @@ cargo run --release -- live
 cargo run --release -- mock --frames 12 --rate 2
 ```
 
-Each frame prints as one line, and the session ends with a reconciliation:
+Each frame prints as two lines - the envelope, then the decoded value - and the
+session ends with the final flight state and a reconciliation:
 
 ```
-[000001] HEARTBEAT              msgid=0   len=9   seq=0   sys=1 comp=1 crc=0x8BD9
-[000002] SYS_STATUS             msgid=1   len=31  seq=1   sys=1 comp=1 crc=0x0F11
+[000001] HEARTBEAT              msgid=0   len=9   seq=0   sys=1 comp=1 crc=0xD4DC
+           -> ARDUPILOTMEGA QUADROTOR  mode LOITER  armed YES
+[000002] SYS_STATUS             msgid=1   len=31  seq=1   sys=1 comp=1 crc=0xCE00
+           -> load 25.0 %  comm drop 0.12 %  battery 12.3 V 8.1 A
 ...
 
++-- MavScope -------------------------------------------------------------------
+| vehicle   ARDUPILOTMEGA QUADROTOR
+| mode      LOITER   armed YES
+| status    ACTIVE
+| attitude  roll  +15.0  pitch   -0.2  yaw  171.9 deg
+| gps       3D_FIX  sats 11  hdop 1.2
+| position  12.971600, 77.594600  alt 920.0 m  rel 12.5 m  hdg 90.0
+| airspeed  12.0 m/s  ground 11.5 m/s  climb +0.3 m/s  thr 55 %
+| battery   12.3 V  8.1 A  75 %
+| messages  14 decoded  (0 other)
+| link      14 frames  0 crc errors  0 decode errors  0 unknown  newest 0.0 s
++-------------------------------------------------------------------------------
+
 --- link summary ---
-  datagrams received : 12
-  frames decoded     : 12
+  datagrams received : 14
+  frames decoded     : 14
   checksum errors    : 0
+  payload errors     : 0
   unknown message id : 0
   bad magic          : 0
   unsupported version: 0
@@ -183,12 +206,18 @@ Each frame prints as one line, and the session ends with a reconciliation:
 | --- | --- | --- |
 | `--port` | both | UDP port, default `14550` |
 | `--hexdump` | live | print a hex dump beneath every frame |
+| `--snapshot` | live | redraw the flight state once a second instead of per frame |
 | `--max-frames` | live | stop after N good frames (`0` = until Ctrl-C) |
 | `--max-datagrams` | live | stop after N datagrams (`0` = until Ctrl-C) |
 | `--frames` | mock | frames to send (`0` = until interrupted) |
 | `--rate` | mock | frames per second (`0` = unthrottled) |
 
-Ctrl-C stops the listener cleanly and prints the summary.
+`--snapshot` is the mode to demo: it replaces the scrolling log with a single
+block that refreshes once per second, which is what a ground station operator
+actually watches. Before the first message arrives it shows `--` rather than
+zeroes, because "no data yet" and "a reading of zero" are different facts.
+
+Ctrl-C stops the listener cleanly and prints the final state and summary.
 
 `replay` arrives in Phase 5.
 
@@ -197,7 +226,9 @@ Ctrl-C stops the listener cleanly and prints the summary.
 ## Decoded message set
 
 Definitions come from the official MAVLink **common** dialect, not from memory.
-Phase 3 hand-parses the first two; the rest go through the `mavlink` crate.
+All seven are decoded in Phase 2 through the generated `mavlink` crate; Phase 3
+adds a hand-written byte-level decoder for the first two as an independent
+cross-check on that crate.
 
 | Message | ID | What MavScope uses it for |
 | --- | --- | --- |
@@ -234,8 +265,8 @@ mavscope/
     main.rs        process entry point and CLI dispatch
     link.rs        UDP bind, receive loop, mock sender   (Phase 1, done)
     frames.rs      MAVLink v2 envelope parsing and CRC  (Phase 1, done)
-    messages.rs    decoded message types                (Phase 2)
-    state.rs       LinkStats, then TelemetryState       (Phase 1, growing)
+    messages.rs    payload decoding into flight state    (Phase 2, done)
+    state.rs       LinkStats and TelemetryState          (Phase 1-2, done)
     log.rs         JSONL write and replay               (Phase 5)
     ui.rs          ratatui dashboard                    (Phase 4)
   tests/

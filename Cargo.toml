@@ -21,3 +21,9 @@ clap = { version = "4", features = ["derive"] }
 # Async runtime: non-blocking UDP receive, timers, and Ctrl-C handling.
 # Only the features actually used are enabled.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+
+# Official MAVLink message definitions, used to decode payloads. Only the
+# common dialect is enabled - the default features also pull in the
+# ardupilotmega dialect and TCP/serial transports, which this program does not
+# use and which roughly triple the build time.
+mavlink = { version = "0.21", default-features = false, features = ["std", "dialect-common"] }

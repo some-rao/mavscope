@@ -43,8 +43,8 @@ Binary crate `mavscope`, Rust edition 2021, stable toolchain, `tokio` for async.
 | `src/main.rs` | CLI dispatch (`clap`): `live`, `replay`, `mock`, `--hexdump`, `--port` | 0-1 |
 | `src/link.rs` | UDP bind and receive loop, reconnect behaviour | 1 |
 | `src/frames.rs` | Hand-rolled MAVLink v2 frame parsing and CRC | 3 |
-| `src/messages.rs` | Decoded message types | 2 |
-| `src/state.rs` | `TelemetryState`, per-type counters, link stats | 2 |
+| `src/messages.rs` | Payload decoding into `TelemetryState` | 2 |
+| `src/state.rs` | `TelemetryState`, per-type counters, link stats, `Session` | 2 |
 | `src/log.rs` | JSONL logging and replay reading | 5 |
 | `src/ui.rs` | `ratatui` + `crossterm` dashboard | 4 |
 | `tests/` | Parser vectors from real captures; end-to-end mock run | 3+ |
@@ -55,7 +55,7 @@ Binary crate `mavscope`, Rust edition 2021, stable toolchain, `tokio` for async.
 - **1 UDP listener + raw frames** - bind 14550, per-packet summary, `--hexdump`,
   packet and CRC-error counters, mock sender. **Done.**
 - **2 Decode core messages** - `mavlink` crate into `TelemetryState`, one-second
-  text snapshot.
+  text snapshot, `--snapshot` mode. **Done.**
 - **3 Hand-rolled parser** - byte-level v2 parser, CRC-16/MCRF4XX with CRC extra,
   `HEARTBEAT` and `GPS_RAW_INT` decoded manually, byte-vector fixtures.
 - **4 TUI dashboard** - ~5 Hz refresh, artificial horizon, `q` quits, `--` for
@@ -79,6 +79,25 @@ Recorded so future sessions do not "fix" them by accident:
 - **`--max-frames` / `--max-datagrams` added.** Bounds make scripted capture and
   deterministic tests possible; without them a corruption test would have to
   wait on a timeout.
+- **Payload decoding landed in Phase 2, through the `mavlink` crate.** The
+  original brief put payload decoding in Phase 3. Phase 2 now uses the crate for
+  all seven tracked messages; Phase 3 adds a hand-written decoder for
+  `HEARTBEAT` and `GPS_RAW_INT` as an *independent cross-check* on the crate,
+  rather than as the only decoder. This keeps the "code teaches" goal (Phase 3
+  shows the byte layout) without a transcription-heavy Phase 2.
+- **`--snapshot` added to `live`.** The brief asks for a one-second text
+  snapshot. Making it a flag, rather than the only output, keeps the per-frame
+  mode from Phase 1 available for wire-level demos. The two are mutually
+  exclusive: mixing them turns the dashboard into a scrolling log.
+- **`LinkStats::decode_errors` is a subset of `frames`.** A frame can be
+  structurally perfect and checksum-clean while its payload cannot be
+  interpreted (the crate is strict about enum values). Such a frame is still a
+  frame, so `accounted_for()` deliberately omits `decode_errors` and the
+  datagram reconciliation invariant from Phase 1 still holds.
+- **The mock sender carries real values and is deterministic.** Its flight
+  profile is a pure function of the lap number: lap zero is exactly the
+  documented constants (so tests can assert them), later laps bank and climb (so
+  a live demo moves). Nothing reads the wall clock.
 
 ## Dependencies
 
@@ -88,15 +107,18 @@ In use (approved by the owner):
 | --- | --- | --- | --- |
 | `clap` (derive) | 4.6 | CLI parsing | 1 |
 | `tokio` | 1.54 | async UDP receive, timers, Ctrl-C | 1 |
+| `mavlink` | 0.21 | official dialect definitions and payload decoding | 2 |
 
 Tokio features are limited to `rt-multi-thread`, `macros`, `net`, `time`,
-`signal`. Add nothing outside this table without asking the owner first.
+`signal`. `mavlink` is pinned to `default-features = false, features = ["std",
+"dialect-common"]`: the defaults add the ardupilotmega dialect and the
+TCP/serial/serde transports, none of which are used, and roughly triple the
+build time. Add nothing outside this table without asking the owner first.
 
 Planned, not yet approved:
 
 | Crate | Purpose | Phase |
 | --- | --- | --- |
-| `mavlink` | official dialect definitions and decoding | 2 |
 | `serde`, `serde_json` | JSONL logging | 5 |
 | `ratatui`, `crossterm` | terminal dashboard | 4 |
 
@@ -110,10 +132,11 @@ recalled from memory. If a value is ever added, cite the same source.
   installed but daemon stopped, `pymavlink` absent.
 - Because of that, Phases 1-5 are developed against the mock sender; SITL is
   verified opportunistically and any gap is reported, not papered over.
-- **SITL remains unverified as of Phase 1.** The Docker daemon is not running on
+- **SITL remains unverified as of Phase 2.** The Docker daemon is not running on
   this machine, so `README.md` marks the SITL commands as documented-but-untested.
-  Do not present them as verified until a real session against `sim_vehicle.py`
-  has happened.
+  Everything claimed for Phases 1-2 was demonstrated against the built-in mock
+  sender over a real UDP socket. Do not present SITL as verified until a real
+  session against `sim_vehicle.py` has happened.
 - Windows has no `--network host` for Docker, so SITL ports must be published
   with `-p 14550:14550/udp`.
 - Raw `raw.githubusercontent.com` fetches via Python's `urllib` return 404 in

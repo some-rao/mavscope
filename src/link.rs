@@ -16,49 +16,56 @@
 //! plausible telemetry. Binding to loopback is the secure default; a future
 //! phase can add an explicit `--bind` flag for genuine remote use.
 //!
+//! # Two output modes
+//!
+//! * **Per-frame** (default): one header line per frame, plus a second line with
+//!   the decoded value. Good for understanding the wire traffic.
+//! * **Snapshot** (`--snapshot`): a one-second refresh of the current flight
+//!   state. Good for watching the vehicle instead of the packets.
+//!
 //! # Mock sender
 //!
-//! [`run_mock`] emits syntactically valid MAVLink v2 frames with zeroed
-//! payloads. It exists so that development and testing never depend on ArduPilot
-//! SITL being installed. Because it uses the same [`crate::frames`] module that
-//! the receiver parses with, it also acts as a round-trip check on that code -
-//! though a passing round-trip proves internal consistency, not conformance with
-//! ArduPilot. Conformance is what SITL (or a real autopilot) demonstrates.
+//! [`run_mock`] emits syntactically valid MAVLink v2 frames carrying an armed
+//! quadcopter in `LOITER`. It exists so that development and testing never
+//! depend on ArduPilot SITL being installed. Because it encodes payloads with the
+//! same `mavlink` crate that the receiver decodes them with, it also acts as a
+//! round-trip check on that code - though a passing round-trip proves internal
+//! consistency, not conformance with ArduPilot. Conformance is what SITL (or a
+//! real autopilot) demonstrates.
 
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use mavlink::dialects::common::{
+    GpsFixType, MavAutopilot, MavBatteryFunction, MavBatteryType, MavMessage, MavModeFlag,
+    MavState, MavSysStatusSensor, MavType, ATTITUDE_DATA, BATTERY_STATUS_DATA,
+    GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA, HEARTBEAT_DATA, SYS_STATUS_DATA, VFR_HUD_DATA,
+};
+use mavlink::{MavlinkVersion, Message};
 use tokio::net::UdpSocket;
 
 use crate::frames::{self, FrameError, ParsedFrame};
-use crate::state::LinkStats;
+use crate::messages::{self, Decoded};
+use crate::state::{Session, TelemetryState};
 
 /// Receive buffer size. A MAVLink v2 frame is at most 280 bytes, but some
 /// autopilots batch several frames into one datagram, so the buffer is
 /// deliberately generous.
 const MAX_DATAGRAM: usize = 4096;
 
-/// Message cycle used by the mock sender: `(message id, payload length)`.
-///
-/// The payload lengths are the `MIN_LEN` values from the official generated
-/// MAVLink C headers - the v1-compatible core length of each message, which is
-/// always legal to transmit.
-const MOCK_CYCLE: [(u32, usize); 7] = [
-    (0, 9),    // HEARTBEAT
-    (1, 31),   // SYS_STATUS
-    (24, 30),  // GPS_RAW_INT
-    (30, 28),  // ATTITUDE
-    (33, 28),  // GLOBAL_POSITION_INT
-    (74, 20),  // VFR_HUD
-    (147, 36), // BATTERY_STATUS
-];
+/// How often `--snapshot` redraws the flight state.
+const SNAPSHOT_PERIOD: Duration = Duration::from_secs(1);
 
 /// Settings for the receive loop.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiveConfig {
     /// Print a hex dump beneath each frame summary.
     pub hexdump: bool,
+    /// Print the decoded flight state once per second instead of one line per
+    /// frame. The two modes are mutually exclusive on purpose: mixing them turns
+    /// the dashboard into a scrolling log.
+    pub snapshot: bool,
     /// Stop after this many valid frames. Zero means run until Ctrl-C.
     pub max_frames: u64,
     /// Stop after this many datagrams, valid or not. Zero means run until
@@ -81,27 +88,35 @@ pub struct MockConfig {
 
 /// Bind the listener and run the receive loop.
 ///
-/// Returns the counters collected during the session so the caller can print a
-/// summary or assert on them.
-pub async fn run_live(port: u16, cfg: LiveConfig) -> io::Result<LinkStats> {
+/// Returns the session - link counters plus the decoded flight state - so the
+/// caller can print a summary or assert on it.
+pub async fn run_live(port: u16, cfg: LiveConfig) -> io::Result<Session> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let socket = UdpSocket::bind(address).await?;
     println!("mavscope: listening on udp://{address}");
     serve(socket, cfg).await
 }
 
-/// Receive and report frames on an already-bound socket.
+/// Receive, decode and report frames on an already-bound socket.
 ///
 /// Separated from [`run_live`] so tests can bind an ephemeral port (`:0`), learn
 /// the port the OS chose, and point the mock sender at it - which keeps the test
 /// suite from colliding with a real SITL instance on 14550.
-pub async fn serve(socket: UdpSocket, cfg: LiveConfig) -> io::Result<LinkStats> {
-    let mut stats = LinkStats::default();
+pub async fn serve(socket: UdpSocket, cfg: LiveConfig) -> io::Result<Session> {
+    let mut session = Session::default();
     let mut buf = vec![0u8; MAX_DATAGRAM];
 
     // Registered once and reused. Re-creating the future inside the loop would
     // re-register the handler on every iteration.
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
+
+    // The ticker for `--snapshot`. `interval` fires immediately, so the first
+    // block is printed before any data arrives - deliberately, because that is
+    // the best demonstration of the `--` placeholders.
+    let mut ticks = tokio::time::interval(SNAPSHOT_PERIOD);
+    // If the machine stalls (debugger, laptop sleep) we want one refresh, not a
+    // burst of catch-up redraws.
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -109,44 +124,69 @@ pub async fn serve(socket: UdpSocket, cfg: LiveConfig) -> io::Result<LinkStats> 
                 println!("\nmavscope: interrupted");
                 break;
             }
+            // The `if` guard disables the branch entirely in per-frame mode, so
+            // no timer work happens at all unless it was asked for.
+            _ = ticks.tick(), if cfg.snapshot => {
+                print!("{}", session.snapshot(SystemTime::now()));
+            }
             received = socket.recv_from(&mut buf) => {
                 let (len, _peer) = received?;
-                stats.datagrams += 1;
-                process_datagram(&buf[..len], &cfg, &mut stats);
+                session.link.datagrams += 1;
+                process_datagram(&buf[..len], &cfg, &mut session);
 
-                if stats.datagrams % 100 == 0 {
-                    println!("  -- {}", stats.ticker());
+                if !cfg.snapshot && session.link.datagrams % 100 == 0 {
+                    println!("  -- {}", session.link.ticker());
                 }
-                if cfg.max_frames > 0 && stats.frames >= cfg.max_frames {
+                if cfg.max_frames > 0 && session.link.frames >= cfg.max_frames {
                     break;
                 }
-                if cfg.max_datagrams > 0 && stats.datagrams >= cfg.max_datagrams {
+                if cfg.max_datagrams > 0 && session.link.datagrams >= cfg.max_datagrams {
                     break;
                 }
             }
         }
     }
 
-    Ok(stats)
+    Ok(session)
 }
 
-/// Parse every frame contained in one datagram and update the counters.
+/// Parse every frame contained in one datagram, decode it, and update counters.
 ///
 /// A datagram may hold more than one frame, so this walks forward by the length
 /// each parsed frame reported.
-fn process_datagram(datagram: &[u8], cfg: &LiveConfig, stats: &mut LinkStats) {
+fn process_datagram(datagram: &[u8], cfg: &LiveConfig, session: &mut Session) {
     let mut offset = 0usize;
     while offset < datagram.len() {
         let remaining = &datagram[offset..];
         match frames::parse_frame(remaining) {
             Ok(frame) => {
-                stats.frames += 1;
-                let raw = &remaining[..frame.frame_len];
-                print_frame(&frame, raw, cfg.hexdump, stats.frames);
+                session.link.frames += 1;
+                let ordinal = session.link.frames;
+
+                // The frame is already known to be intact; the only thing left
+                // that can fail is interpreting the payload.
+                match messages::decode(frame.msgid, frame.payload, &mut session.telemetry) {
+                    Ok(decoded) => {
+                        if !cfg.snapshot {
+                            print_frame(&frame, ordinal, Some(decoded), &session.telemetry);
+                        }
+                    }
+                    Err(err) => {
+                        session.link.decode_errors += 1;
+                        if !cfg.snapshot {
+                            print_frame(&frame, ordinal, None, &session.telemetry);
+                        }
+                        eprintln!("  ! {err}");
+                    }
+                }
+
+                if cfg.hexdump && !cfg.snapshot {
+                    print!("{}", format_hexdump(&remaining[..frame.frame_len]));
+                }
                 offset += frame.frame_len;
             }
             Err(err) => {
-                classify(&err, stats);
+                classify(&err, &mut session.link);
                 eprintln!("  ! {err}");
                 // A bad frame tells us nothing about where the next one begins,
                 // so we stop inspecting this datagram instead of guessing. A
@@ -161,8 +201,8 @@ fn process_datagram(datagram: &[u8], cfg: &LiveConfig, stats: &mut LinkStats) {
 /// Attribute a parse failure to exactly one counter.
 ///
 /// Keeping this total (every error maps somewhere) is what makes
-/// [`LinkStats::accounted_for`] reconcile with the datagram count.
-fn classify(err: &FrameError, stats: &mut LinkStats) {
+/// [`crate::state::LinkStats::accounted_for`] reconcile with the datagram count.
+fn classify(err: &FrameError, stats: &mut crate::state::LinkStats) {
     match err {
         FrameError::BadChecksum { .. } => stats.crc_errors += 1,
         FrameError::UnknownMessageId { .. } => stats.unknown_msgid += 1,
@@ -172,8 +212,13 @@ fn classify(err: &FrameError, stats: &mut LinkStats) {
     }
 }
 
-/// Print the one-line summary for a good frame.
-fn print_frame(frame: &ParsedFrame<'_>, raw: &[u8], hexdump: bool, ordinal: u64) {
+/// Print the header line for a frame, and the decoded detail beneath it.
+fn print_frame(
+    frame: &ParsedFrame<'_>,
+    ordinal: u64,
+    decoded: Option<Decoded>,
+    telemetry: &TelemetryState,
+) {
     let name = frames::message_name(frame.msgid).unwrap_or("UNKNOWN");
     let signed = if frame.signed { " signed" } else { "" };
     println!(
@@ -185,8 +230,8 @@ fn print_frame(frame: &ParsedFrame<'_>, raw: &[u8], hexdump: bool, ordinal: u64)
         frame.compid,
         frame.checksum,
     );
-    if hexdump {
-        print!("{}", format_hexdump(raw));
+    if let Some(decoded) = decoded {
+        println!("           -> {}", decoded.detail(telemetry));
     }
 }
 
@@ -216,6 +261,135 @@ fn format_hexdump(bytes: &[u8]) -> String {
     out
 }
 
+/// One lap of synthetic telemetry: seven messages describing an armed
+/// quadcopter hovering in `LOITER`.
+///
+/// The values are a **pure function of the lap number**, so lap zero is exactly
+/// the documented baseline and can be asserted in a test. Later laps add a
+/// gentle bank and a slow climb, which is what makes a live demo look alive
+/// rather than frozen. Nothing is driven by the wall clock, so a test run and a
+/// demo run see the same sequence.
+fn mock_lap(lap: u64) -> Vec<(u32, Vec<u8>)> {
+    // 0.35 radians per lap: roughly one full roll oscillation every 18 laps.
+    let phase = lap as f32 * 0.35;
+    let roll = 0.1 + 0.25 * phase.sin();
+    let pitch = -0.05 + 0.10 * (phase * 0.7).sin();
+    let relative_alt_m = 12.0 + 3.0 * (phase * 0.5).sin();
+
+    // The sensors a healthy Copter reports as present, enabled and healthy.
+    let sensors = MavSysStatusSensor::MAV_SYS_STATUS_SENSOR_3D_GYRO
+        | MavSysStatusSensor::MAV_SYS_STATUS_SENSOR_3D_ACCEL
+        | MavSysStatusSensor::MAV_SYS_STATUS_SENSOR_3D_MAG
+        | MavSysStatusSensor::MAV_SYS_STATUS_SENSOR_GPS;
+
+    let messages = vec![
+        // HEARTBEAT (id 0): ArduCopter, quadrotor, armed, mode 5 = LOITER.
+        MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+            custom_mode: 5,
+            mavtype: MavType::MAV_TYPE_QUADROTOR,
+            autopilot: MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA,
+            base_mode: MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED,
+            system_status: MavState::MAV_STATE_ACTIVE,
+            mavlink_version: 3,
+        }),
+        // SYS_STATUS (id 1): 25 % CPU load, 12.3 V, 8.1 A, 75 % remaining,
+        // 0.12 % packet loss.
+        MavMessage::SYS_STATUS(SYS_STATUS_DATA {
+            onboard_control_sensors_present: sensors,
+            onboard_control_sensors_enabled: sensors,
+            onboard_control_sensors_health: sensors,
+            load: 250,
+            voltage_battery: 12_300,
+            current_battery: 810,
+            drop_rate_comm: 12,
+            errors_comm: 0,
+            errors_count1: 0,
+            errors_count2: 0,
+            errors_count3: 0,
+            errors_count4: 0,
+            battery_remaining: 75,
+        }),
+        // GPS_RAW_INT (id 24): 3D fix, 11 satellites, HDOP 1.2, Bengaluru.
+        MavMessage::GPS_RAW_INT(GPS_RAW_INT_DATA {
+            time_usec: 0,
+            lat: 129_716_000,
+            lon: 775_946_000,
+            alt: 920_000,
+            eph: 120,
+            epv: 150,
+            vel: 0,
+            cog: 0,
+            fix_type: GpsFixType::GPS_FIX_TYPE_3D_FIX,
+            satellites_visible: 11,
+        }),
+        // ATTITUDE (id 30): radians, as MAVLink defines them.
+        MavMessage::ATTITUDE(ATTITUDE_DATA {
+            time_boot_ms: 0,
+            roll,
+            pitch,
+            yaw: 3.0,
+            rollspeed: 0.0,
+            pitchspeed: 0.0,
+            yawspeed: 0.0,
+        }),
+        // GLOBAL_POSITION_INT (id 33): same position, plus height above home.
+        MavMessage::GLOBAL_POSITION_INT(GLOBAL_POSITION_INT_DATA {
+            time_boot_ms: 0,
+            lat: 129_716_000,
+            lon: 775_946_000,
+            alt: 920_000,
+            relative_alt: (relative_alt_m * 1000.0) as i32,
+            vx: 0,
+            vy: 0,
+            vz: 0,
+            hdg: 9000,
+        }),
+        // VFR_HUD (id 74): already in metres, metres per second, percent.
+        MavMessage::VFR_HUD(VFR_HUD_DATA {
+            airspeed: 12.0,
+            groundspeed: 11.5,
+            alt: 920.0,
+            climb: 0.3,
+            heading: 90,
+            throttle: 55,
+        }),
+        // BATTERY_STATUS (id 147): three 4.1 V cells, 8.1 A, 75 %.
+        MavMessage::BATTERY_STATUS(BATTERY_STATUS_DATA {
+            current_consumed: 1200,
+            energy_consumed: 0,
+            temperature: 250,
+            voltages: [
+                4100,
+                4100,
+                4100,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX,
+                u16::MAX,
+            ],
+            current_battery: 810,
+            id: 0,
+            battery_function: MavBatteryFunction::MAV_BATTERY_FUNCTION_ALL,
+            mavtype: MavBatteryType::MAV_BATTERY_TYPE_LIPO,
+            battery_remaining: 75,
+        }),
+    ];
+
+    // `ser` writes the bare payload, with MAVLink 2 trailing-zero trimming
+    // already applied, so `frames::build_frame` can add the envelope directly.
+    messages
+        .into_iter()
+        .map(|message| {
+            let mut buf = [0u8; 280];
+            let len = message.ser(MavlinkVersion::V2, &mut buf);
+            (message.message_id(), buf[..len].to_vec())
+        })
+        .collect()
+}
+
 /// Send synthetic MAVLink frames until the requested count is reached.
 ///
 /// Returns how many frames were actually sent.
@@ -240,30 +414,31 @@ pub async fn run_mock(cfg: MockConfig) -> io::Result<u64> {
 
     let mut sent: u64 = 0;
     let mut seq: u8 = 0;
-    let mut index: usize = 0;
+    let mut lap: u64 = 0;
 
-    loop {
-        if cfg.frames > 0 && sent >= cfg.frames {
-            break;
+    'laps: loop {
+        for (msgid, payload) in mock_lap(lap) {
+            if cfg.frames > 0 && sent >= cfg.frames {
+                break 'laps;
+            }
+            let frame = frames::build_frame(seq, 1, 1, msgid, &payload).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("cannot build a frame for message id {msgid}"),
+                )
+            })?;
+
+            socket.send_to(&frame, cfg.target).await?;
+            sent += 1;
+            // MAVLink sequence numbers tell the receiver which frames it missed,
+            // so they must advance on every frame, not every lap.
+            seq = seq.wrapping_add(1);
+
+            if let Some(period) = period {
+                tokio::time::sleep(period).await;
+            }
         }
-
-        let (msgid, payload_len) = MOCK_CYCLE[index % MOCK_CYCLE.len()];
-        let payload = vec![0u8; payload_len];
-        let frame = frames::build_frame(seq, 1, 1, msgid, &payload).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("cannot build a frame for message id {msgid}"),
-            )
-        })?;
-
-        socket.send_to(&frame, cfg.target).await?;
-        sent += 1;
-        seq = seq.wrapping_add(1);
-        index += 1;
-
-        if let Some(period) = period {
-            tokio::time::sleep(period).await;
-        }
+        lap += 1;
     }
 
     Ok(sent)
@@ -277,39 +452,52 @@ mod tests {
         LiveConfig::default()
     }
 
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "expected {expected}, got {actual}"
+        );
+    }
+
     #[test]
-    fn a_valid_frame_is_counted_and_printed() {
+    fn a_valid_frame_is_counted_and_decoded() {
         let raw = frames::build_frame(1, 1, 1, 0, &[0u8; 9]).unwrap();
-        let mut stats = LinkStats::default();
-        process_datagram(&raw, &quiet(), &mut stats);
-        assert_eq!(stats.frames, 1);
-        assert_eq!(stats.accounted_for(), 1);
+        let mut session = Session::default();
+        process_datagram(&raw, &quiet(), &mut session);
+        assert_eq!(session.link.frames, 1);
+        assert_eq!(session.link.accounted_for(), 1);
+        // A zeroed HEARTBEAT is still a decodable HEARTBEAT: vehicle type 0,
+        // autopilot 0 and mode 0 are all defined values.
+        assert_eq!(session.telemetry.counts.heartbeat, 1);
     }
 
     #[test]
     fn two_frames_in_one_datagram_are_both_parsed() {
         let mut raw = frames::build_frame(1, 1, 1, 0, &[0u8; 9]).unwrap();
         raw.extend_from_slice(&frames::build_frame(2, 1, 1, 30, &[0u8; 28]).unwrap());
-        let mut stats = LinkStats::default();
-        process_datagram(&raw, &quiet(), &mut stats);
-        assert_eq!(stats.frames, 2);
+        let mut session = Session::default();
+        process_datagram(&raw, &quiet(), &mut session);
+        assert_eq!(session.link.frames, 2);
+        assert_eq!(session.telemetry.counts.heartbeat, 1);
+        assert_eq!(session.telemetry.counts.attitude, 1);
     }
 
     #[test]
     fn a_flipped_payload_byte_is_counted_as_a_checksum_error() {
         let mut raw = frames::build_frame(1, 1, 1, 0, &[0u8; 9]).unwrap();
         raw[12] ^= 0xFF;
-        let mut stats = LinkStats::default();
-        process_datagram(&raw, &quiet(), &mut stats);
-        assert_eq!(stats.frames, 0);
-        assert_eq!(stats.crc_errors, 1);
+        let mut session = Session::default();
+        process_datagram(&raw, &quiet(), &mut session);
+        assert_eq!(session.link.frames, 0);
+        assert_eq!(session.link.crc_errors, 1);
+        assert_eq!(session.telemetry.counts.heartbeat, 0);
     }
 
     #[test]
     fn junk_is_counted_as_bad_magic() {
-        let mut stats = LinkStats::default();
-        process_datagram(&[0xDE, 0xAD, 0xBE, 0xEF], &quiet(), &mut stats);
-        assert_eq!(stats.bad_magic, 1);
+        let mut session = Session::default();
+        process_datagram(&[0xDE, 0xAD, 0xBE, 0xEF], &quiet(), &mut session);
+        assert_eq!(session.link.bad_magic, 1);
     }
 
     #[test]
@@ -317,9 +505,93 @@ mod tests {
         let bytes = [
             0xFD, 0x02, 0x00, 0x00, 0x07, 0x01, 0x01, 0x0F, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
-        let mut stats = LinkStats::default();
-        process_datagram(&bytes, &quiet(), &mut stats);
-        assert_eq!(stats.unknown_msgid, 1);
+        let mut session = Session::default();
+        process_datagram(&bytes, &quiet(), &mut session);
+        assert_eq!(session.link.unknown_msgid, 1);
+    }
+
+    #[test]
+    fn a_payload_that_cannot_decode_is_counted_without_breaking_the_link() {
+        // A structurally valid HEARTBEAT whose `mavtype` byte is 200 - a value
+        // the common dialect does not define. The frame must still count as a
+        // frame, and the failure must land in its own counter.
+        let mut payload = vec![0u8; 9];
+        payload[4] = 200;
+        let raw = frames::build_frame(1, 1, 1, 0, &payload).unwrap();
+        let mut session = Session::default();
+        process_datagram(&raw, &quiet(), &mut session);
+
+        assert_eq!(session.link.frames, 1);
+        assert_eq!(session.link.decode_errors, 1);
+        assert_eq!(session.link.accounted_for(), 1, "no double counting");
+    }
+
+    #[test]
+    fn mock_lap_zero_decodes_to_the_documented_values() {
+        let mut session = Session::default();
+        for (msgid, payload) in mock_lap(0) {
+            let raw = frames::build_frame(0, 1, 1, msgid, &payload).expect("mock payload");
+            process_datagram(&raw, &quiet(), &mut session);
+        }
+
+        assert_eq!(session.link.frames, 7);
+        assert_eq!(session.link.decode_errors, 0);
+        assert_eq!(session.telemetry.counts.tracked_total(), 7);
+
+        let beat = &session
+            .telemetry
+            .heartbeat
+            .as_ref()
+            .expect("heartbeat")
+            .value;
+        assert!(beat.armed);
+        assert_eq!(beat.mode, "LOITER");
+        assert_eq!(beat.vehicle_type, "QUADROTOR");
+
+        let gps = &session.telemetry.gps.as_ref().expect("gps").value;
+        assert_close(gps.lat_deg, 12.9716);
+        assert_close(gps.lon_deg, 77.5946);
+        assert_close(gps.alt_m, 920.0);
+        assert_eq!(gps.satellites, 11);
+
+        let att = &session.telemetry.attitude.as_ref().expect("attitude").value;
+        assert_close(att.roll_deg, 5.729_578);
+        assert_close(att.pitch_deg, -2.864_789);
+
+        let pos = &session
+            .telemetry
+            .global_position
+            .as_ref()
+            .expect("position")
+            .value;
+        assert_close(pos.relative_alt_m, 12.0);
+        assert_close(pos.heading_deg.expect("heading"), 90.0);
+
+        let hud = &session.telemetry.vfr_hud.as_ref().expect("hud").value;
+        assert_close(hud.airspeed_ms, 12.0);
+        assert_close(hud.climb_ms, 0.3);
+        assert_close(hud.throttle_pct, 55.0);
+
+        let battery = session.telemetry.battery_view().expect("battery");
+        assert_close(battery.voltage_v.expect("voltage"), 12.3);
+        assert_close(battery.current_a.expect("current"), 8.1);
+        assert_close(battery.remaining_pct.expect("remaining"), 75.0);
+    }
+
+    #[test]
+    fn every_mock_lap_is_encodable_and_parsable() {
+        // The mock must never emit a frame the receiver cannot handle, including
+        // on laps where the bank and climb are non-zero.
+        for lap in 0..40 {
+            let mut session = Session::default();
+            for (msgid, payload) in mock_lap(lap) {
+                let raw =
+                    frames::build_frame(0, 1, 1, msgid, &payload).expect("mock payload builds");
+                process_datagram(&raw, &quiet(), &mut session);
+            }
+            assert_eq!(session.link.decode_errors, 0, "lap {lap}");
+            assert_eq!(session.link.frames, 7, "lap {lap}");
+        }
     }
 
     #[test]

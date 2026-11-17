@@ -340,13 +340,201 @@ resynchroniser is a separate, testable feature.
 
 ---
 
+## Phase 2 - Decoding the core message set
+
+### What was built and why
+
+Phase 1 could tell you that a frame was well formed and what type it was. Phase 2
+turns those bytes into flight state you can read. Four things landed:
+
+1. **`src/messages.rs`** - decodes seven messages (`HEARTBEAT`, `SYS_STATUS`,
+   `GPS_RAW_INT`, `ATTITUDE`, `GLOBAL_POSITION_INT`, `VFR_HUD`,
+   `BATTERY_STATUS`) and merges each one into the shared state.
+2. **`src/state.rs`** - a `TelemetryState` that holds the latest value of each
+   message together with the moment it arrived (`Stamped<T>`), plus per-message
+   counters, and a `Session` that pairs it with the Phase 1 link counters.
+3. **`--snapshot`** - a one-second refresh of the flight state instead of a
+   scrolling log, and a final state block printed when any run ends.
+4. **A mock sender with real values** - an armed quadcopter in `LOITER` over
+   Bengaluru, so the decoded numbers can be asserted exactly.
+
+One new dependency: **`mavlink` 0.21**, approved by the owner, with default
+features switched off so only the `common` dialect is compiled. The defaults pull
+in the ardupilotmega dialect and the TCP/serial transports, none of which this
+program uses, and roughly triple the build time.
+
+### Key concepts
+
+**Two layers, two jobs.** The envelope (magic byte, length, checksum) is identical
+for every message, while the payload layout is different for every message. Phase
+1 wrote and tested the envelope. Phase 2 adds the payload half. Keeping them apart
+means a new message type is a new `match` arm, not a change to the transport.
+
+**Normalise units exactly once.** MAVLink is built for a narrow radio link, so it
+sends integers with the scale factors baked in: latitude as degrees times ten
+million (`129716000` = `12.9716`), altitude in millimetres, attitude in radians,
+voltage in millivolts, current in centiamps. Every conversion happens in
+`messages.rs`, at the point of decoding. Everything downstream works in SI units.
+The alternative - converting at the point of display - means four separate places
+can each get the factor wrong, and a factor-of-ten bug in a latitude looks like a
+perfectly plausible coordinate.
+
+**MAVLink 2 trims trailing zero bytes.** A fixed-layout message does not have to
+be sent at full length: if the last fields are zero, the sender omits them. An
+`ATTITUDE` is 28 bytes on paper but arrives as 16 bytes here, because the angular
+rates are zero. The receiver zero-pads back to the full layout. This is why you
+cannot check "payload length must equal 28" - that check would reject perfectly
+valid traffic. The crate handles the padding; the point is knowing it happens.
+
+**`custom_mode` is autopilot-specific, not a MAVLink field with fixed meaning.**
+MAVLink defines the *number* but not what it means; each autopilot assigns its
+own. ArduCopter 5 is `LOITER`; PX4 5 is something else; ArduPlane has a different
+table again. So the mode is only translated when the autopilot says
+`ARDUPILOTMEGA` **and** the vehicle class is a rotorcraft (ArduCopter, not
+ArduPlane/Rover/Sub). Otherwise the display says `MODE 5`. Showing the wrong mode
+name is worse than admitting the number is not understood.
+
+**Arming is a bit, not a field.** There is no `armed` boolean in `HEARTBEAT`. Bit
+7 of `base_mode` is `MAV_MODE_FLAG_SAFETY_ARMED` (0x80); the other seven bits
+describe unrelated things such as manual input and HIL. So arming is a bit test
+(`contains`), never an equality test.
+
+**There is no single "battery voltage" field.** `BATTERY_STATUS` carries up to ten
+individual cell voltages in millivolts, with `UINT16_MAX` marking an unused slot,
+so the pack voltage is the sum of the populated cells. Current and remaining
+charge use -1 for "not measured". `SYS_STATUS` carries its own copy of the same
+figures. The display merges them field by field: the dedicated message wins where
+it has a value, and a field it leaves blank falls back to `SYS_STATUS`. That is
+why the state stores `Option<f64>` rather than `f64`.
+
+**Missing is not zero.** A vehicle that does not report HDOP, or has no battery
+telemetry, must not show `0.0`. Zero volts and "no reading" mean opposite things
+on a gauge. Every optional field is `Option`, and the snapshot prints `--`. The
+first block printed by `--snapshot`, before any data has arrived, is all `--` for
+exactly this reason - it is a deliberate demonstration, not an empty screen.
+
+**Three different failures, three different counters.** A corrupted frame is a
+*checksum* error. A message type with no published CRC extra is an *unknown
+message id* - not an error, just unverifiable. A frame that is intact but whose
+payload cannot be interpreted is a *decode* error. The third is new in this phase
+and matters: the `mavlink` crate is strict about enumeration values, so a vehicle
+reporting a `MAV_TYPE` this dialect version does not define fails the whole
+payload parse. That is a value, not a panic - it is counted, reported, and the
+receiver keeps listening. Note that a decode error is a *subset* of `frames`, not
+a new bucket, so the reconciliation rule from Phase 1 still holds:
+`accounted_for() == datagrams`.
+
+**The mock is a function, not a clock.** The synthetic flight is a pure function
+of the lap number. Lap zero is exactly the documented constants, so a test can
+assert `roll == 5.7296°`; later laps add a gentle bank and climb, so a live demo
+does not look frozen. Nothing reads the wall clock, so a test run and a demo run
+see the same sequence.
+
+### How to run and demo it
+
+Terminal 1, the dashboard:
+
+```powershell
+cargo run --release -- live --snapshot
+```
+
+Terminal 2, the stand-in drone:
+
+```powershell
+cargo run --release -- mock --frames 70 --rate 10
+```
+
+The block redraws once per second: mode `LOITER`, `armed YES`, `3D_FIX` with 11
+satellites, a bank that grows and returns, height above home drifting between 9
+and 15 m, 12.3 V and 8.1 A. Press Ctrl-C and the final state block plus the link
+summary are printed.
+
+For the wire-level view, drop `--snapshot`:
+
+```powershell
+cargo run --release -- live --max-frames 14
+```
+
+Each frame now prints two lines - the envelope line from Phase 1, and a `->` line
+with the decoded value, so you can point at a `HEARTBEAT` and read
+`ARDUPILOTMEGA QUADROTOR mode LOITER armed YES` underneath it.
+
+The 60-second demo script: run `live --snapshot` and `mock --rate 10` side by
+side, narrate one block top to bottom (who, what mode, where, how fast, how much
+power), then stop the mock and watch the `newest` age climb while the values stay
+put - that is the difference between "the last thing I heard" and "what is
+happening now", which is the whole reason every value is stamped.
+
+For proof that the numbers are exact, not merely plausible:
+
+```powershell
+cargo test
+```
+
+`mock_lap_zero_decodes_to_the_documented_values` asserts the constants, and
+`mock_stream_arrives_intact_and_decodes` does the same through a real UDP socket.
+
+### Likely interview questions
+
+**1. How do you know the decoded numbers are correct, rather than just
+self-consistent?**
+Three ways. The scale factors are documented per field in the code and match the
+MAVLink specification (degrees times 1e7, millimetres, radians, centidegrees,
+millivolts, centiamps). The payload layouts and enum names come from the generated
+dialect, not from memory, so field order cannot drift. And the tests assert
+physical values - 12.9716° latitude, 920 m, 5.7296° of roll from 0.1 radians -
+rather than "a message arrived". The honest limitation is that the mock uses the
+same crate the receiver decodes with, so this proves internal consistency; real
+conformance needs ArduPilot SITL, which is still unverified on this machine.
+
+**2. Why use a crate for payload decoding when Phase 1 hand-writes the frame
+parser?**
+Because the two have different risk profiles. The envelope is small, fixed and the
+part the project exists to demonstrate, so hand-writing it teaches and proves the
+protocol. Payload decoding is seven layouts, each with its own field order and
+scale factors; hand-writing all of them would be a transcription exercise whose
+failure mode is a silent wrong number. Phase 3 hand-writes two of them anyway, as
+an independent cross-check on the crate - the crate is trusted, but not blindly.
+
+**3. What does `custom_mode` mean, and why does the display sometimes show
+`MODE 5` instead of a name?**
+`custom_mode` is a number whose meaning is assigned by the autopilot, not by
+MAVLink. ArduCopter 5 is LOITER; PX4 and ArduPlane number their modes differently.
+Translating it is only safe when both the autopilot family and the vehicle class
+are known, so the code translates only for ArduPilot rotorcraft and otherwise
+shows the raw number. A ground station that displays the wrong flight mode is more
+dangerous than one that says it does not know.
+
+**4. Why are missing values `Option` rather than zero?**
+Because zero is a legitimate reading. `0.0 V` on a battery gauge and "this vehicle
+does not report battery voltage" would look identical, and the first one should
+trigger an emergency. MAVLink itself uses sentinels - `UINT16_MAX` for an unused
+cell or an absent HDOP, `-1` for unmeasured current - and those are mapped to
+`None`, then displayed as `--`. The distinction survives all the way from the
+wire to the screen.
+
+**5. What can still go wrong with this decoder?**
+The `mavlink` crate rejects a whole payload if any enum field holds a value the
+dialect does not define, so a newer firmware reporting a new vehicle type would
+cost us that `HEARTBEAT` - it is counted as a decode error, not a crash, but the
+data is lost. We do not verify MAVLink 2 message signatures, so the signature is
+recognised and reported but not authenticated. MAVLink v1 is classified and
+ignored. And the listener is loopback-only by design. Those are all stated limits
+with a clear next step, not hidden assumptions.
+
+**6. Why stamp every value with a time?**
+Because "where is the drone?" and "where was the drone three seconds ago?" are
+different questions. Each decoded value carries the instant it arrived, so the
+display can show the age of the data and a later phase can alert on link silence.
+Without timestamps, a frozen feed and a hovering drone look exactly the same - and
+that is the failure that gets people killed in real operations.
+
+---
+
 ## What comes next
 
-**Phase 2 - decode core messages.** Add the `mavlink` crate, decode
-`HEARTBEAT`, `SYS_STATUS`, `GPS_RAW_INT`, `ATTITUDE`, `GLOBAL_POSITION_INT`,
-`VFR_HUD` and `BATTERY_STATUS` into a shared `TelemetryState`, and add a
-one-second text snapshot showing mode, armed state, GPS fix, attitude and
-battery. The mock sender starts carrying real values instead of zeros, so the
-snapshot can be asserted exactly.
-
-That phase needs one new dependency: `mavlink`. Nothing else.
+**Phase 3 - hand-rolled payload parser.** Keep the `mavlink` crate, but add a
+byte-level decoder in `src/frames.rs` for `HEARTBEAT` (id 0) and `GPS_RAW_INT`
+(id 24): read each field at its documented offset, apply the scale factors by
+hand, and prove it agrees with the crate. Byte-vector fixtures come from real
+captures, so the two independent decoders can be compared on the same bytes.

@@ -70,13 +70,13 @@ pub const SIGNATURE_FLAG: u8 = 0x01;
 /// verified, and is reported as `UnknownMessageId` rather than silently accepted.
 pub fn crc_extra(msgid: u32) -> Option<u8> {
     match msgid {
-        0 => Some(50),   // HEARTBEAT
-        1 => Some(124),  // SYS_STATUS
-        24 => Some(24),  // GPS_RAW_INT
-        30 => Some(39),  // ATTITUDE
-        33 => Some(104), // GLOBAL_POSITION_INT
-        74 => Some(20),  // VFR_HUD
-        147 => Some(154),// BATTERY_STATUS
+        0 => Some(50),    // HEARTBEAT
+        1 => Some(124),   // SYS_STATUS
+        24 => Some(24),   // GPS_RAW_INT
+        30 => Some(39),   // ATTITUDE
+        33 => Some(104),  // GLOBAL_POSITION_INT
+        74 => Some(20),   // VFR_HUD
+        147 => Some(154), // BATTERY_STATUS
         _ => None,
     }
 }
@@ -168,7 +168,10 @@ impl std::fmt::Display for FrameError {
                 write!(f, "bad magic 0x{byte:02X} (expected 0x{MAGIC_V2:02X})")
             }
             FrameError::UnsupportedVersion { magic } => {
-                write!(f, "MAVLink v1 framing 0x{magic:02X} is not decoded in this build")
+                write!(
+                    f,
+                    "MAVLink v1 framing 0x{magic:02X} is not decoded in this build"
+                )
             }
             FrameError::UnknownMessageId { msgid } => {
                 write!(f, "unknown message id {msgid} (checksum not verified)")
@@ -223,10 +226,8 @@ pub fn parse_frame(buf: &[u8]) -> Result<ParsedFrame<'_>, FrameError> {
     let msgid = u32::from(buf[7]) | (u32::from(buf[8]) << 8) | (u32::from(buf[9]) << 16);
 
     let signed = incompat_flags & SIGNATURE_FLAG != 0;
-    let total_len = HEADER_LEN
-        + payload_len
-        + CHECKSUM_LEN
-        + if signed { SIGNATURE_LEN } else { 0 };
+    let total_len =
+        HEADER_LEN + payload_len + CHECKSUM_LEN + if signed { SIGNATURE_LEN } else { 0 };
 
     if buf.len() < total_len {
         return Err(FrameError::TooShort { len: buf.len() });
@@ -356,7 +357,10 @@ mod tests {
     fn rejects_bad_magic() {
         let mut bytes = heartbeat_fixture();
         bytes[0] = 0x00;
-        assert_eq!(parse_frame(&bytes), Err(FrameError::BadMagic { byte: 0x00 }));
+        assert_eq!(
+            parse_frame(&bytes),
+            Err(FrameError::BadMagic { byte: 0x00 })
+        );
     }
 
     #[test]
@@ -378,7 +382,10 @@ mod tests {
     fn rejects_truncated_frame() {
         let bytes = heartbeat_fixture();
         let cut = &bytes[..bytes.len() - 3];
-        assert_eq!(parse_frame(cut), Err(FrameError::TooShort { len: cut.len() }));
+        assert_eq!(
+            parse_frame(cut),
+            Err(FrameError::TooShort { len: cut.len() })
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 
@@ -23,14 +24,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Receive MAVLink frames over UDP and print one line per frame.
+    /// Receive MAVLink frames over UDP, decode them, and report the flight state.
     Live {
         /// UDP port to listen on, on the loopback interface.
         #[arg(long, default_value_t = 14550)]
         port: u16,
-        /// Also print a hex dump for every frame.
+        /// Also print a hex dump for every frame (ignored with --snapshot).
         #[arg(long)]
         hexdump: bool,
+        /// Show the decoded flight state once per second instead of one line
+        /// per frame.
+        #[arg(long)]
+        snapshot: bool,
         /// Stop after this many valid frames; 0 runs until Ctrl-C.
         #[arg(long, default_value_t = 0)]
         max_frames: u64,
@@ -82,19 +87,27 @@ async fn run(cli: Cli) -> io::Result<()> {
         Command::Live {
             port,
             hexdump,
+            snapshot,
             max_frames,
             max_datagrams,
         } => {
-            let stats = link::run_live(
+            let session = link::run_live(
                 port,
                 LiveConfig {
                     hexdump,
+                    snapshot,
                     max_frames,
                     max_datagrams,
                 },
             )
             .await?;
-            print_summary(&stats);
+
+            // Printing the final state unconditionally makes a bounded run such
+            // as `live --max-frames 7` self-explanatory: the last thing on screen
+            // is what the vehicle was saying when the capture stopped.
+            println!();
+            print!("{}", session.snapshot(SystemTime::now()));
+            print_summary(&session.link);
             Ok(())
         }
         Command::Mock { port, frames, rate } => {
@@ -117,6 +130,7 @@ fn print_summary(stats: &LinkStats) {
     println!("  datagrams received : {}", stats.datagrams);
     println!("  frames decoded     : {}", stats.frames);
     println!("  checksum errors    : {}", stats.crc_errors);
+    println!("  payload errors     : {}", stats.decode_errors);
     println!("  unknown message id : {}", stats.unknown_msgid);
     println!("  bad magic          : {}", stats.bad_magic);
     println!("  unsupported version: {}", stats.bad_version);
