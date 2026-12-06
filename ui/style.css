@@ -35,7 +35,7 @@ body {
 
 body {
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-rows: auto auto 1fr auto;
   gap: 12px;
   padding: 14px 16px 10px;
   background: radial-gradient(circle at 20% 0%, #14202d 0%, var(--bg) 55%);
@@ -48,6 +48,33 @@ body {
   overflow-x: hidden;
   overflow-y: auto;
   user-select: none;
+}
+
+/* ---------- alert strip ---------- */
+
+.alertbar {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 12px;
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.alertbar .alert-label {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  opacity: 0.8;
+}
+
+.alertbar[data-state="bad"] {
+  color: var(--bad);
+  border-color: #4a2222;
+  background: #1c1214;
 }
 
 /* ---------- top bar ---------- */

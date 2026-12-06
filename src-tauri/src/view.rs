@@ -13,6 +13,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mavscope::alerts::Alert;
 use mavscope::state::{
     AttitudeState, GlobalPositionState, GpsState, HeartbeatState, Session, VfrHudState,
 };
@@ -46,6 +47,15 @@ pub struct SessionView {
     pub verify: VerifyView,
     /// Transport-level counters.
     pub link: LinkView,
+    /// Alerts active at the moment of the snapshot.
+    pub alerts: Vec<AlertView>,
+    /// Link-silence threshold in milliseconds.
+    ///
+    /// The window needs the number, not just the resulting alert: link silence
+    /// is the one rule judged by a ticking clock, and the window must keep
+    /// counting after events stop arriving. Rust owns the threshold, so the
+    /// window and the terminal cannot disagree about what "silent" means.
+    pub link_silence_ms: u64,
 }
 
 /// Who the vehicle is and what it is doing (`HEARTBEAT`, id 0).
@@ -158,6 +168,20 @@ pub struct VerifyView {
     pub last_mismatch: Option<&'static str>,
 }
 
+/// One active alert, projected for the window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertView {
+    /// Stable identifier, e.g. `lowBattery`, for JavaScript to match on.
+    pub kind: String,
+    /// Display name, e.g. `LOW BATTERY`.
+    pub label: String,
+    /// Measured value and limit, e.g. `battery 15 % (limit 20 %)`.
+    pub detail: String,
+    /// When the condition first became true, in milliseconds since the epoch.
+    pub since_ms: u64,
+}
+
 /// Transport counters, carried through from [`mavscope::state::LinkStats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -221,6 +245,19 @@ impl SessionView {
                 decode_errors: session.link.decode_errors,
                 unknown_msgid: session.link.unknown_msgid,
             },
+            alerts: session.alerts.active.iter().map(AlertView::from).collect(),
+            link_silence_ms: session.alerts.config.link_silence.as_millis() as u64,
+        }
+    }
+}
+
+impl From<&Alert> for AlertView {
+    fn from(value: &Alert) -> Self {
+        Self {
+            kind: value.kind.id().to_string(),
+            label: value.kind.label().to_string(),
+            detail: value.detail.clone(),
+            since_ms: epoch_ms(value.since),
         }
     }
 }
@@ -330,6 +367,8 @@ mod tests {
         assert_eq!(view.messages, MessageView::default());
         assert_eq!(view.verify, VerifyView::default());
         assert_eq!(view.link, LinkView::default());
+        assert!(view.alerts.is_empty());
+        assert_eq!(view.link_silence_ms, 3000);
     }
 
     #[test]
@@ -399,6 +438,7 @@ mod tests {
                 ..LinkStats::default()
             },
             telemetry,
+            ..Session::default()
         };
 
         let view = SessionView::capture(&session, UNIX_EPOCH);
@@ -433,5 +473,24 @@ mod tests {
         let before = UNIX_EPOCH - std::time::Duration::from_secs(1);
         let view = SessionView::capture(&Session::default(), before);
         assert_eq!(view.emitted_at_ms, 0);
+    }
+
+    #[test]
+    fn active_alerts_are_projected_with_their_kind_and_since_time() {
+        use mavscope::alerts::{Alert, AlertKind};
+
+        let mut session = Session::default();
+        session.alerts.active = vec![Alert {
+            kind: AlertKind::LowBattery,
+            since: UNIX_EPOCH + std::time::Duration::from_millis(1_000),
+            detail: "battery 15 % (limit 20 %)".to_string(),
+        }];
+
+        let view = SessionView::capture(&session, UNIX_EPOCH);
+        let alert = view.alerts.first().expect("one alert");
+        assert_eq!(alert.kind, "lowBattery");
+        assert_eq!(alert.label, "LOW BATTERY");
+        assert_eq!(alert.detail, "battery 15 % (limit 20 %)");
+        assert_eq!(alert.since_ms, 1_000);
     }
 }

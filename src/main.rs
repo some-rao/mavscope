@@ -8,10 +8,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
+use mavscope::alerts::AlertConfig;
 use mavscope::link::{self, LiveConfig, MockConfig};
 use mavscope::log::{self, ReplayConfig};
 use mavscope::state::LinkStats;
@@ -22,6 +23,40 @@ use mavscope::state::LinkStats;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Alert thresholds shared by `live` and `replay`.
+///
+/// One struct keeps the two subcommands from growing different flag names for
+/// the same rule; the defaults are the library's [`AlertConfig`] defaults.
+#[derive(Debug, Clone, Args)]
+struct AlertArgs {
+    /// Warn when remaining battery charge is at or below this percentage.
+    #[arg(long, default_value_t = 20.0, value_name = "PCT")]
+    battery_low: f64,
+    /// Warn when fewer than this many satellites are used, or the fix is below 3D.
+    #[arg(long, default_value_t = 6, value_name = "N")]
+    gps_min_sats: u8,
+    /// Warn when no telemetry has arrived for this many seconds.
+    #[arg(long, default_value_t = 3, value_name = "SECS")]
+    link_silence: u64,
+    /// Warn when farther than this many metres from the first fix; 0 disables.
+    #[arg(long, default_value_t = 0.0, value_name = "METRES")]
+    geofence_radius: f64,
+}
+
+impl AlertArgs {
+    /// Turn the flags into the library's configuration type.
+    fn to_config(&self) -> AlertConfig {
+        AlertConfig {
+            battery_low_pct: self.battery_low,
+            gps_min_sats: self.gps_min_sats,
+            link_silence: Duration::from_secs(self.link_silence),
+            // Zero means "no fence": a radius of zero would alarm on every
+            // metre of GPS noise, which is not a useful default.
+            geofence_radius_m: (self.geofence_radius > 0.0).then_some(self.geofence_radius),
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -47,6 +82,8 @@ enum Command {
         /// Write every decoded frame to a JSONL log for later replay.
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
+        #[command(flatten)]
+        alerts: AlertArgs,
     },
     /// Replay a JSONL capture through the decoder at its original rate.
     Replay {
@@ -56,6 +93,8 @@ enum Command {
         /// Playback speed: 1 = original rate, 2 = twice as fast, 0 = no delay.
         #[arg(long, default_value_t = 1.0)]
         speed: f64,
+        #[command(flatten)]
+        alerts: AlertArgs,
     },
     /// Emit synthetic MAVLink frames, so the decoder can run without SITL.
     Mock {
@@ -105,6 +144,7 @@ async fn run(cli: Cli) -> io::Result<()> {
             max_frames,
             max_datagrams,
             log,
+            alerts,
         } => {
             let session = link::run_live(
                 port,
@@ -113,6 +153,7 @@ async fn run(cli: Cli) -> io::Result<()> {
                     snapshot,
                     quiet: false,
                     log,
+                    alerts: alerts.to_config(),
                     max_frames,
                     max_datagrams,
                 },
@@ -127,12 +168,17 @@ async fn run(cli: Cli) -> io::Result<()> {
             print_summary(&session.link);
             Ok(())
         }
-        Command::Replay { path, speed } => {
+        Command::Replay {
+            path,
+            speed,
+            alerts,
+        } => {
             let session = log::run_replay(
                 &path,
                 ReplayConfig {
                     speed,
                     quiet: false,
+                    alerts: alerts.to_config(),
                 },
             )
             .await?;

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::net::UdpSocket;
 
+use mavscope::alerts::{AlertConfig, AlertKind};
 use mavscope::link::{self, LiveConfig, MockConfig};
 use mavscope::log::{self, ReplayConfig};
 
@@ -73,6 +74,7 @@ async fn a_live_capture_replays_into_the_same_session() {
             ReplayConfig {
                 speed: 0.0,
                 quiet: true,
+                ..ReplayConfig::default()
             },
         ),
     )
@@ -108,4 +110,65 @@ async fn a_live_capture_replays_into_the_same_session() {
     let gps = &replayed.telemetry.gps.expect("gps").value;
     assert!((gps.lat_deg - 12.9716).abs() < 1e-6);
     assert_eq!(gps.satellites, 11);
+}
+
+#[tokio::test]
+async fn replay_raises_alerts_offline_with_the_configured_rules() {
+    const FRAMES: u64 = 7;
+    let path = temp_log("replay-alerts");
+
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral port");
+    let target = socket.local_addr().expect("local address");
+    let sender = tokio::spawn(async move {
+        link::run_mock(MockConfig {
+            target,
+            frames: FRAMES,
+            rate_hz: 0.0,
+        })
+        .await
+    });
+
+    tokio::time::timeout(
+        GUARD,
+        link::serve(
+            socket,
+            LiveConfig {
+                quiet: true,
+                log: Some(path.clone()),
+                max_frames: FRAMES,
+                ..LiveConfig::default()
+            },
+        ),
+    )
+    .await
+    .expect("the receiver must not hang")
+    .expect("the receive loop must not fail");
+    sender
+        .await
+        .expect("sender task must not panic")
+        .expect("sender must not fail");
+
+    // The mock reports 75 % battery, so an 80 % limit must raise the alert.
+    // This is the Phase 6 promise in practice: alerts are testable offline by
+    // replaying a capture, with no drone and no waiting on wall time.
+    let replayed = log::run_replay(
+        &path,
+        ReplayConfig {
+            speed: 0.0,
+            quiet: true,
+            alerts: AlertConfig {
+                battery_low_pct: 80.0,
+                ..AlertConfig::default()
+            },
+        },
+    )
+    .await
+    .expect("replay must not fail");
+    let _ = std::fs::remove_file(&path);
+
+    assert!(replayed.alerts.is_active(AlertKind::LowBattery));
+    assert!(!replayed.alerts.is_active(AlertKind::GpsLoss));
+    assert!(!replayed.alerts.is_active(AlertKind::Geofence));
 }

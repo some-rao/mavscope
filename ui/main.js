@@ -69,6 +69,8 @@ for (const id of [
   "verify",
   "verify-item",
   "age",
+  "alertbar",
+  "alert-text",
 ]) {
   el[id] = document.getElementById(id);
 }
@@ -86,6 +88,9 @@ let activePort = null;
 
 /** The attitude most recently drawn, so a window resize can repaint at once. */
 let lastAttitude = null;
+
+/** The most recent payload, kept so the ticking clock can re-render alerts. */
+let lastView = null;
 
 /* ------------------------------------------------------------------ */
 /* formatting                                                          */
@@ -142,6 +147,7 @@ function render(view) {
   if (!view) {
     return;
   }
+  lastView = view;
 
   const hb = view.heartbeat;
   el.autopilot.textContent = hb ? hb.autopilot : DASH;
@@ -402,6 +408,30 @@ function setStatus(kind, text) {
 }
 
 /**
+ * Render the alert strip from the last payload plus the ticking clock.
+ *
+ * Every rule except one is decided in Rust and arrives in `view.alerts`. Link
+ * silence is the exception: it is about the *absence* of events, so when the
+ * feed stops there is no new payload to carry the alert. The window owns a
+ * clock that keeps running, so it applies the threshold Rust sent
+ * (`linkSilenceMs`) to the age it already displays - one rule, one owner of
+ * the number, no second threshold to drift.
+ */
+function renderAlerts(ageSeconds) {
+  const alerts = lastView?.alerts ?? [];
+  const lines = alerts.map((alert) => `${alert.label}: ${alert.detail}`);
+
+  const linkSilence = (lastView?.linkSilenceMs ?? 3000) / 1000;
+  const alreadyReported = alerts.some((alert) => alert.kind === "linkSilence");
+  if (running && !alreadyReported && ageSeconds !== null && ageSeconds > linkSilence) {
+    lines.push(`LINK SILENCE: no telemetry for ${ageSeconds.toFixed(0)} s`);
+  }
+
+  el["alert-text"].textContent = lines.length ? lines.join("  ·  ") : "none";
+  el.alertbar.dataset.state = lines.length ? "bad" : "ok";
+}
+
+/**
  * Age of the newest telemetry event, in seconds, or `null` before the first.
  *
  * Computed from the wall clock rather than from an event field on purpose: when
@@ -412,6 +442,7 @@ function setStatus(kind, text) {
 function updateAge() {
   const age = lastEventAt ? (Date.now() - lastEventAt) / 1000 : null;
   el.age.textContent = age === null ? DASH : `${age.toFixed(1)} s`;
+  renderAlerts(age);
 
   if (!running) {
     return;
@@ -458,6 +489,7 @@ async function start() {
 
   running = true;
   lastEventAt = 0;
+  lastView = null;
   activePort = port;
   el.stop.disabled = false;
   setStatus("idle", `listening · no data yet (udp ${port})`);
@@ -477,6 +509,7 @@ async function stop() {
     return;
   }
   running = false;
+  lastView = null;
   el.listen.disabled = false;
   setStatus("stopped", "not listening");
 }
@@ -518,6 +551,7 @@ if (!invoke || !listen) {
   listen(STOPPED_EVENT, () => {
     // Covers both the Stop button and a receive loop that ended on its own.
     running = false;
+    lastView = null;
     el.listen.disabled = false;
     el.stop.disabled = true;
     setStatus("stopped", "not listening");

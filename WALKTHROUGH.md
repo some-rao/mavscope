@@ -1060,10 +1060,163 @@ alternative is a log that looks complete but silently misses its tail.
 
 ---
 
-## What comes next
+## Phase 6 - Alerts and geofence
 
-**Phase 6 (stretch) - alerts.** Low battery, GPS loss, link silence and a
-geofence radius warning, driven by the timestamps every value already carries.
-The log and replay from Phase 5 also make those alerts testable offline: replay
-a capture that ends in a battery sag and assert the alert fires at the right
-record.
+### What was built and why
+
+Phase 5 gave the decoder a memory. Phase 6 gives it a judgement. Four things
+landed:
+
+1. **`src/alerts.rs`** - `AlertConfig` (thresholds), `AlertKind`, `Alert`,
+   `AlertState` and an `AlertEngine` that evaluates four rules and remembers the
+   launch point.
+2. **Evaluation in the shared loop** - `serve_with` judges the rules after every
+   datagram *and* on its one-second tick, so link silence is noticed while
+   nothing is arriving. Newly raised alerts print as one event line.
+3. **CLI thresholds** - `--battery-low`, `--gps-min-sats`, `--link-silence` and
+   `--geofence-radius` on both `live` and `replay`.
+4. **The window** - `SessionView` carries the active alerts and the
+   link-silence threshold; the dashboard renders an alert strip and applies the
+   threshold to its own ticking age clock.
+
+No new dependency. The geofence distance is a few lines of haversine, which is
+also a good interview answer.
+
+### Key concepts
+
+**Alerts are conditions, not events.** The active list is recomputed from the
+current state on every evaluation. A condition that clears disappears; one that
+persists keeps its original `since` timestamp. The engine returns only the
+kinds that were *newly* raised, so the terminal prints one line per transition
+instead of one line per second. A latch that stays up until an operator
+acknowledges it is a legitimate design - but it is a different one, and it needs
+an acknowledge action that does not exist yet.
+
+**Missing data is not an alert.** No battery message must never be read as
+"0 % battery". Every rule requires the value it judges to be present, the same
+`Option`-not-zero rule the decoder follows everywhere. Link silence is the one
+rule about absence, and even it stays quiet until the first message has
+arrived: a receiver that was never fed must not start screaming.
+
+**Link silence needs a clock, not a packet.** Every other rule can be judged
+when a datagram arrives. Silence is exactly the case where nothing arrives, so
+the receive loop's one-second tick runs even without `--snapshot` and evaluates
+the rules. The dashboard cannot receive that tick - its observer only fires on
+datagrams - so the view carries `linkSilenceMs` and `main.js` applies it to the
+age it already displays. One threshold, owned by Rust, evaluated by whichever
+side has a running clock.
+
+**Home is the first fix.** The geofence compares the current position against
+the first position seen in the session: the launch point in a live flight, the
+start of the log in a replay. That definition means a capture which begins
+already outside the fence cannot retroactively alarm - there is no earlier
+point to compare against - and it needs no extra input from the operator. The
+distance is haversine on a spherical Earth, accurate to a few tenths of a
+percent, which is irrelevant at the scale of "am I outside 200 m".
+
+**Replay judges on the log's timeline.** For each record, the gap since the
+previous record is the link age, and the record's timestamp is "now". A
+recorded outage therefore raises the same link-silence alert it would live, and
+a battery sag raises at the right record - alerts are testable offline with no
+drone and no wall-clock waiting.
+
+**One rule set, two front ends.** The terminal snapshot and the window read the
+same `AlertState`. The window's strip is a projection, not a second
+implementation: if the two ever disagreed, the operator would have to decide
+which display to believe, which is exactly the failure this project's single
+decoder exists to prevent.
+
+### How to run and demo it
+
+Live, with thresholds low enough that the mock trips them:
+
+```powershell
+cargo run --release -- live --snapshot --battery-low 80 --gps-min-sats 12
+cargo run --release -- mock --rate 5
+```
+
+The snapshot grows two lines:
+
+```text
+| alert     LOW BATTERY  battery 75 % (limit 80 %)
+| alert     GPS LOSS     3D_FIX with 11 sats (need 3D and 12)
+```
+
+Link silence is the one to demo by stopping the sender: leave `live` running,
+send a burst with `mock --frames 7`, then stop sending. After three seconds a
+`LINK SILENCE` line appears in the snapshot (and the status pill in the window
+turns to `idle · no update for N s`).
+
+The geofence needs horizontal movement, which the mock does not produce - its
+position is fixed on purpose so tests can assert exact coordinates. Use a
+moving capture or SITL:
+
+```powershell
+cargo run --release -- replay moving-capture.jsonl --geofence-radius 100
+```
+
+Offline, with the Phase 5 log:
+
+```powershell
+cargo run --release -- replay capture.jsonl --speed 0 --battery-low 80
+```
+
+That prints the alert events and the active set in the closing snapshot.
+`tests/log_replay.rs` asserts the same thing without a human reading it.
+
+### Likely interview questions
+
+**1. Why are alerts recomputed instead of latched?**
+Because the condition is the truth. If the battery recovers, an alarm that
+stays up is a false alarm, and false alarms train an operator to ignore the
+panel. The current design keeps `since` while the condition persists, so the
+display can still say "low battery for 40 s", but it clears the moment the
+measurement says otherwise. A latch with an acknowledge action is a valid
+alternative for conditions that need operator attention - it is just a
+different product decision, and it is not implemented here.
+
+**2. Why does a missing battery reading not raise a low-battery alert?**
+Because zero is a legitimate reading and absence is not zero. A vehicle with no
+battery telemetry is not a vehicle at 0 %; it is a vehicle whose state is
+unknown. Treating those as the same would fire an alarm on every vehicle that
+does not report a field, which is worse than staying quiet. The same rule
+applies to GPS and position.
+
+**3. How can link silence fire when no packets arrive to trigger evaluation?**
+The receive loop owns a one-second timer, and the timer branch evaluates the
+rules whether or not data arrived. The dashboard has no such event stream, so
+the view sends it the threshold and JavaScript applies it to the wall-clock age
+it already renders - the window keeps counting after events stop, which is the
+whole point.
+
+**4. How is the geofence distance computed, and where is home?**
+Haversine great-circle distance on a spherical Earth with a mean radius, a few
+tenths of a percent off the true ellipsoid - irrelevant at fence scale. Home is
+the first position seen in the session, fused position preferred over raw GPS.
+That makes it the launch point live and the log start on replay, with no extra
+configuration.
+
+**5. How do you test alerts without flying a drone?**
+Two layers. Unit tests in `alerts.rs` construct a `Session` with exact values
+and assert each rule, including that a missing value raises nothing and that
+`since` survives repeated evaluations. An integration test captures the mock
+stream to JSONL, replays it with an 80 % battery limit, and asserts the low
+battery alert is active - the same code path the live receiver uses, with no
+wall-clock waiting.
+
+---
+
+## Where the project stands
+
+All six phases are delivered: UDP receive and frame parsing, the core message
+set, the hand-written cross-check, the Tauri dashboard, JSONL logging with timed
+replay, and the alert rules. The verification command stays the same -
+`cargo build --workspace --all-targets`, `cargo test --workspace`,
+`cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --
+check` - and a phase is not done until all four are clean.
+
+Honest limits that remain, all documented rather than hidden: SITL has never
+been verified on this machine (Docker daemon stopped), MAVLink 2 signatures are
+recognised but not verified, a corrupt datagram stops parsing at the first bad
+frame instead of resynchronising, and the listener is loopback-only. Each is a
+well-scoped next feature rather than a mystery.

@@ -223,6 +223,7 @@ fn the_snapshot_reports_the_check_count() {
     let session = Session {
         link: LinkStats::default(),
         telemetry,
+        ..Session::default()
     };
     let rendered = session.snapshot(std::time::SystemTime::now());
 

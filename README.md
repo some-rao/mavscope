@@ -5,22 +5,24 @@ A MAVLink telemetry decoder and terminal ground station, written in Rust.
 MavScope receives the MAVLink v2 telemetry stream that an ArduPilot drone emits,
 decodes it, and renders the vehicle's live flight state in a desktop dashboard
 (Tauri 2.0), with a plain-text terminal snapshot for headless use. Captures can
-be written to a JSONL log and replayed at their original rate. Phase 6 will add
-alerts.
+be written to a JSONL log and replayed at their original rate, and the decoder
+raises alerts for low battery, GPS loss, a silent link and leaving a geofence.
 
 It is built to be read as well as run: the wire format is hand-parsed and
 documented byte by byte, so the protocol knowledge is visible in the code rather
 than hidden inside a library.
 
-**Status: Phase 5 of 6 (logging and replay).** The decoder receives MAVLink
+**Status: Phase 6 of 6 (alerts), complete.** The decoder receives MAVLink
 v2 frames over UDP, validates them, decodes the seven core messages into live
 flight state, and can show that state either as a one-second text snapshot or in
 a desktop window with an artificial horizon. `HEARTBEAT` and `GPS_RAW_INT` are
 also decoded a second time, by hand, at documented byte offsets, and the two
 implementations are compared on every one of those frames. `live --log FILE`
 writes every decoded frame to JSONL, and `replay FILE` runs the capture back
-through the same decoder at its original rate (scaled by `--speed`). Each phase
-is delivered and reviewed separately; see `WALKTHROUGH.md` for what each phase
+through the same decoder at its original rate (scaled by `--speed`). Alerts for
+low battery, GPS loss, link silence and the geofence are evaluated in the same
+shared loop and shown in the snapshot, the window and every replay. Each phase
+was delivered and reviewed separately; see `WALKTHROUGH.md` for what each phase
 contains and how to explain it.
 
 **New to drones?** Read `LEARNING.md` first - it is a reading path matched to
@@ -37,7 +39,7 @@ this project, with a one-week plan and the vocabulary an interviewer will use.
 | Hand-written `HEARTBEAT` / `GPS_RAW_INT` decoders, cross-checked live | 3 | done |
 | Desktop dashboard (Tauri 2.0) with attitude indicator and link stats | 4 | done |
 | JSONL logging and timed replay | 5 | done |
-| Alerts and geofence warnings | 6 (stretch) | next |
+| Alerts and geofence warnings | 6 (stretch) | done |
 
 ---
 
@@ -222,6 +224,11 @@ session ends with the final flight state and a reconciliation:
 | `--frames` | mock | frames to send (`0` = until interrupted) |
 | `--rate` | mock | frames per second (`0` = unthrottled) |
 | `--log FILE` | live | write every decoded frame to a JSONL log |
+| `--battery-low PCT` | live, replay | warn at or below this charge, default `20` |
+| `--gps-min-sats N` | live, replay | warn below this many satellites or without a 3D fix, default `6` |
+| `--link-silence SECS` | live, replay | warn after this long without telemetry, default `3` |
+| `--geofence-radius M` | live, replay | warn beyond this distance from the first fix, `0` = off |
+| `--speed N` | replay | playback speed: `1` original, `2` double, `0` no delay |
 
 ### Logging and replay
 
@@ -241,6 +248,23 @@ cargo run --release -- replay capture.jsonl
 cargo run --release -- replay capture.jsonl --speed 2   # twice as fast
 cargo run --release -- replay capture.jsonl --speed 0   # no delay
 ```
+
+### Alerts
+
+Four conditions are evaluated continuously and shown in the snapshot, the
+desktop window and every replay:
+
+| Alert | Raised when |
+| --- | --- |
+| `LOW BATTERY` | remaining charge is at or below `--battery-low` |
+| `GPS LOSS` | the fix is below 3D, or fewer than `--gps-min-sats` satellites are used |
+| `LINK SILENCE` | no telemetry has arrived for `--link-silence` seconds |
+| `GEOFENCE` | the vehicle is farther than `--geofence-radius` metres from its first fix |
+
+A missing value never raises an alert: no battery message is not 0 % battery.
+The geofence reference is the first position seen - the launch point in a live
+flight, the start of the log in a replay - so a capture that begins outside the
+fence cannot retroactively alarm.
 
 `--snapshot` is the mode to demo: it replaces the scrolling log with a single
 block that refreshes once per second, which is what a ground station operator
@@ -331,6 +355,7 @@ mavscope/
   src/
     lib.rs         library root (exists so tests can link the decoder)
     main.rs        process entry point and CLI dispatch
+    alerts.rs      low battery, GPS loss, link silence, geofence  (Phase 6, done)
     link.rs        UDP bind, receive loop, mock sender   (Phase 1, done)
     frames.rs      MAVLink v2 envelope parsing and CRC  (Phase 1, done)
     messages.rs    payload decoding, hand-written check   (Phase 2-3, done)

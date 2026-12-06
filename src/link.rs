@@ -46,6 +46,7 @@ use mavlink::dialects::common::{
 use mavlink::{MavlinkVersion, Message};
 use tokio::net::UdpSocket;
 
+use crate::alerts::{AlertConfig, AlertEngine, AlertKind};
 use crate::frames::{self, FrameError, ParsedFrame};
 use crate::log::JsonlLogger;
 use crate::messages::{self, Decoded};
@@ -84,6 +85,11 @@ pub struct LiveConfig {
     /// back through the same decoder - see [`crate::log`]. The desktop app
     /// leaves this `None`; logging and replay are terminal features.
     pub log: Option<PathBuf>,
+    /// Thresholds for the Phase 6 alerts.
+    ///
+    /// Carried here so `live` and `replay` can share one rule set while the
+    /// desktop app simply keeps the defaults.
+    pub alerts: AlertConfig,
     /// Stop after this many valid frames. Zero means run until Ctrl-C.
     pub max_frames: u64,
     /// Stop after this many datagrams, valid or not. Zero means run until
@@ -166,6 +172,8 @@ where
     F: FnMut(&Session),
 {
     let mut session = Session::default();
+    session.alerts.config = cfg.alerts;
+    let mut alert_engine = AlertEngine::new();
     let mut buf = vec![0u8; MAX_DATAGRAM];
 
     // The log file is opened here, before the first datagram, so "cannot create
@@ -196,15 +204,35 @@ where
                 }
                 break;
             }
-            // The `if` guard disables the branch entirely when the mode is off,
-            // so no timer work happens at all unless it was asked for.
-            _ = ticks.tick(), if cfg.snapshot && !cfg.quiet => {
-                print!("{}", session.snapshot(SystemTime::now()));
+            // The ticker runs even without `--snapshot`: link silence is judged
+            // by the clock, not by arriving packets, so a silent link must
+            // still be evaluated while nothing is received. The snapshot, when
+            // asked for, is just the visible half of the same tick.
+            _ = ticks.tick() => {
+                let now = SystemTime::now();
+                let link_age = session.telemetry.newest_age(now);
+                let raised = alert_engine.evaluate(&mut session, link_age, now);
+                if !cfg.quiet && !cfg.snapshot {
+                    print_alerts(&session, &raised);
+                }
+                if cfg.snapshot && !cfg.quiet {
+                    print!("{}", session.snapshot(now));
+                }
             }
             received = socket.recv_from(&mut buf) => {
                 let (len, _peer) = received?;
                 session.link.datagrams += 1;
                 process_datagram(&buf[..len], &cfg, &mut session, logger.as_mut());
+
+                // New data clears conditions and can raise others; evaluating
+                // here keeps the window's alert list in step with the values it
+                // arrives with.
+                let now = SystemTime::now();
+                let link_age = session.telemetry.newest_age(now);
+                let raised = alert_engine.evaluate(&mut session, link_age, now);
+                if !cfg.quiet && !cfg.snapshot {
+                    print_alerts(&session, &raised);
+                }
 
                 // Notify only after the datagram has been fully parsed and
                 // decoded, so an observer can never see a half-updated session.
@@ -325,6 +353,19 @@ fn classify(err: &FrameError, stats: &mut crate::state::LinkStats) {
         FrameError::BadMagic { .. } => stats.bad_magic += 1,
         FrameError::UnsupportedVersion { .. } => stats.bad_version += 1,
         FrameError::TooShort { .. } => stats.truncated += 1,
+    }
+}
+
+/// Print each newly raised alert as one event line.
+///
+/// Only the transition is printed, not the ongoing condition: repeating it
+/// every second would bury the telemetry it warns about. The snapshot and the
+/// window show the active set continuously instead.
+pub(crate) fn print_alerts(session: &Session, raised: &[AlertKind]) {
+    for kind in raised {
+        if let Some(alert) = session.alerts.get(*kind) {
+            println!("  ! ALERT {}: {}", kind.label(), alert.detail);
+        }
     }
 }
 

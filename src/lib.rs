@@ -7,6 +7,7 @@
 //! makes the end-to-end test - "run the mock sender, receive it, check the
 //! counters" - possible at all.
 
+pub mod alerts;
 pub mod frames;
 pub mod link;
 pub mod log;

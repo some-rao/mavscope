@@ -23,6 +23,8 @@
 
 use std::time::{Duration, SystemTime};
 
+use crate::alerts::AlertState;
+
 /// Counters describing what the receiver has seen so far.
 ///
 /// Every received datagram increments exactly one of the categories below, so
@@ -367,6 +369,8 @@ pub struct Session {
     pub link: LinkStats,
     /// Decoded telemetry.
     pub telemetry: TelemetryState,
+    /// Active Phase 6 alerts and the thresholds that produced them.
+    pub alerts: AlertState,
 }
 
 /// Width of the text snapshot, in characters.
@@ -465,6 +469,20 @@ impl Session {
             None => out.push_str("| battery   --\n"),
         }
 
+        if self.alerts.active.is_empty() {
+            out.push_str("| alerts    none\n");
+        } else {
+            // One line per alert: joining them would sooner or later overflow
+            // the box width, and a clipped alert is worse than a second line.
+            for alert in &self.alerts.active {
+                out.push_str(&format!(
+                    "| alert     {:<12} {}\n",
+                    alert.kind.label(),
+                    alert.detail
+                ));
+            }
+        }
+
         let age = match telemetry.newest_age(now) {
             Some(age) => format!("{:.1} s", age.as_secs_f64()),
             None => "--".to_string(),
@@ -557,8 +575,47 @@ mod tests {
         let snapshot = Session::default().snapshot(SystemTime::now());
         assert!(snapshot.contains("| mode      --"));
         assert!(snapshot.contains("| battery   --"));
+        assert!(snapshot.contains("| alerts    none"));
         assert!(snapshot.contains("newest --"));
         assert!(!snapshot.contains("+0.0"));
+    }
+
+    #[test]
+    fn alert_lines_fit_in_the_snapshot_box() {
+        use crate::alerts::{Alert, AlertKind};
+
+        let mut session = Session::default();
+        session.alerts.active = vec![
+            Alert {
+                kind: AlertKind::LowBattery,
+                since: SystemTime::UNIX_EPOCH,
+                detail: "battery 15 % (limit 20 %)".to_string(),
+            },
+            Alert {
+                kind: AlertKind::GpsLoss,
+                since: SystemTime::UNIX_EPOCH,
+                detail: "2D_FIX with 3 sats (need 3D and 6)".to_string(),
+            },
+            Alert {
+                kind: AlertKind::LinkSilence,
+                since: SystemTime::UNIX_EPOCH,
+                detail: "no telemetry for 12.3 s (limit 3 s)".to_string(),
+            },
+            Alert {
+                kind: AlertKind::Geofence,
+                since: SystemTime::UNIX_EPOCH,
+                detail: "350 m from home (limit 200 m)".to_string(),
+            },
+        ];
+
+        let snapshot = session.snapshot(SystemTime::now());
+        assert!(snapshot.contains("| alert     LOW BATTERY"));
+        for line in snapshot.lines() {
+            assert!(
+                line.chars().count() <= SNAPSHOT_WIDTH,
+                "alert line is too wide: {line}"
+            );
+        }
     }
 
     #[test]

@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::alerts::{AlertConfig, AlertEngine};
 use crate::frames;
 use crate::link::{self, LiveConfig};
 use crate::state::Session;
@@ -216,8 +217,11 @@ pub struct ReplayConfig {
     /// Playback speed multiplier: `1.0` is the original rate, `0.0` (or any
     /// non-positive value) replays as fast as the decoder can go.
     pub speed: f64,
-    /// Suppress the per-frame lines.
+    /// Suppress the per-frame lines and alert events.
     pub quiet: bool,
+    /// Alert thresholds. Replay judges them against the log's own timeline,
+    /// so a recorded outage raises the same link-silence alert it would live.
+    pub alerts: AlertConfig,
 }
 
 impl Default for ReplayConfig {
@@ -225,6 +229,7 @@ impl Default for ReplayConfig {
         Self {
             speed: 1.0,
             quiet: false,
+            alerts: AlertConfig::default(),
         }
     }
 }
@@ -237,8 +242,11 @@ impl Default for ReplayConfig {
 /// reproduce the logged wall-clock gaps divided by [`ReplayConfig::speed`].
 pub async fn run_replay(path: &Path, cfg: ReplayConfig) -> io::Result<Session> {
     let mut session = Session::default();
+    session.alerts.config = cfg.alerts;
+    let mut alert_engine = AlertEngine::new();
     let live = LiveConfig {
         quiet: cfg.quiet,
+        alerts: cfg.alerts,
         ..LiveConfig::default()
     };
     let mut previous: Option<u64> = None;
@@ -246,22 +254,34 @@ pub async fn run_replay(path: &Path, cfg: ReplayConfig) -> io::Result<Session> {
     for record in read_log(path)? {
         let record = record?;
 
-        if let Some(previous) = previous {
-            // `saturating_sub` treats an out-of-order (hand-edited) log as
-            // "no wait" instead of a panic or a negative duration.
-            let gap_ms = record.at_ms.saturating_sub(previous);
-            if cfg.speed > 0.0 && gap_ms > 0 {
-                let seconds = (gap_ms as f64 / 1000.0) / cfg.speed;
+        // Time since the previous record: both the wait to reproduce and the
+        // link age to judge. `saturating_sub` treats an out-of-order
+        // (hand-edited) log as "no wait" instead of a panic.
+        let gap =
+            previous.map(|previous| Duration::from_millis(record.at_ms.saturating_sub(previous)));
+        if let Some(gap) = gap {
+            if cfg.speed > 0.0 && !gap.is_zero() {
+                let seconds = gap.as_secs_f64() / cfg.speed;
                 tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
             }
         }
-        previous = Some(record.at_ms);
 
         // One record is one frame, but the counter semantics stay the same as
         // live: a datagram was received, and `process_datagram` accounts for
         // what was inside it.
         session.link.datagrams += 1;
         link::process_datagram(&record.frame, &live, &mut session, None);
+
+        // `gap` is how long the link was silent before this record, and the
+        // record's stamp is "now" - so replay raises exactly the alerts the
+        // live capture would have, on the log's own timeline.
+        let at = UNIX_EPOCH + Duration::from_millis(record.at_ms);
+        let raised = alert_engine.evaluate(&mut session, gap, at);
+        if !cfg.quiet {
+            link::print_alerts(&session, &raised);
+        }
+
+        previous = Some(record.at_ms);
     }
 
     Ok(session)
@@ -370,6 +390,7 @@ mod tests {
             ReplayConfig {
                 speed: 0.0,
                 quiet: true,
+                ..ReplayConfig::default()
             },
         )
         .await

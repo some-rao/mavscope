@@ -47,6 +47,7 @@ Rust edition 2021, stable toolchain, `tokio` for async.
 | `src/messages.rs` | Payload decoding into `TelemetryState` | 2 |
 | `src/state.rs` | `TelemetryState`, per-type counters, link stats, `Session` | 2 |
 | `src/log.rs` | JSONL logging and replay reading | 5 |
+| `src/alerts.rs` | Alert rules, thresholds, geofence distance | 6 |
 | `src-tauri/` | Tauri 2.0 desktop app: window, commands, event push | 4 |
 | `tests/` | Parser vectors from real captures; end-to-end mock run | 3+ |
 
@@ -65,7 +66,8 @@ Rust edition 2021, stable toolchain, `tokio` for async.
   headless mode. **Done.**
 - **5 Logging + replay** - JSONL with wall-clock stamps, replay at original rate
   with `--speed Nx`. **Done.**
-- **6 Stretch** - low battery, GPS loss, link silence, geofence radius. **Next.**
+- **6 Stretch** - low battery, GPS loss, link silence, geofence radius.
+  **Done.**
 
 ### Deliberate deviations from the original brief
 
@@ -158,6 +160,30 @@ Recorded so future sessions do not "fix" them by accident:
 - **The desktop app does not log.** `LiveConfig::log` is `None` there; logging
   and replay are terminal features in Phase 5, and the dashboard needs no
   change.
+- **Alerts are conditions, not latched events.** The active list is recomputed
+  on every evaluation; a cleared condition disappears, and a persisting one
+  keeps its original `since`. The engine returns only newly raised kinds so a
+  caller prints one event line, not one per second. Do not turn this into a
+  latch without asking: an alert that stays up after the battery recovers is a
+  false alarm the operator learns to ignore.
+- **Missing data never raises an alert.** No battery message is not 0 %
+  battery. Every rule requires its value to be present (`Option` semantics from
+  Phase 2). Link silence is the one rule about absence, and even it stays quiet
+  until the first message has arrived.
+- **Link silence is judged by the clock, not by packets.** `serve_with` runs its
+  one-second tick even without `--snapshot` so a silent link is still
+  evaluated. The dashboard cannot receive that tick (the observer only fires on
+  datagrams), so `SessionView` carries `linkSilenceMs` and `main.js` applies it
+  to the age it already displays - one threshold owned by Rust, evaluated by
+  whichever side owns a running clock.
+- **The geofence reference is the first fix.** For a live flight that is the
+  launch point; for a replay it is the start of the log. A capture that begins
+  already outside the fence cannot retroactively alarm, and the mock (which
+  does not move horizontally) cannot demonstrate the geofence - the unit tests
+  and a moving capture do.
+- **Replay judges alerts on the log's timeline.** The gap between records is
+  the link age, and the record stamp is `now`, so battery/GPS/geofence/link
+  alerts are reproducible offline with no drone and no wall-clock waiting.
 
 ## Dependencies
 
