@@ -34,3 +34,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 # ardupilotmega dialect and TCP/serial transports, which this program does not
 # use and which roughly triple the build time.
 mavlink = { version = "0.21", default-features = false, features = ["std", "dialect-common"] }
+
+# Serialisation for the JSONL log: `serde` derives the record struct and
+# `serde_json` writes and reads one JSON object per line. Both are already in
+# the dependency graph through Tauri, so this adds no new code to the build.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

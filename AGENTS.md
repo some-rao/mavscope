@@ -64,8 +64,8 @@ Rust edition 2021, stable toolchain, `tokio` for async.
   that release and rebind the port. The Phase 2 text snapshot stays as the
   headless mode. **Done.**
 - **5 Logging + replay** - JSONL with wall-clock stamps, replay at original rate
-  with `--speed Nx`.
-- **6 Stretch** - low battery, GPS loss, link silence, geofence radius.
+  with `--speed Nx`. **Done.**
+- **6 Stretch** - low battery, GPS loss, link silence, geofence radius. **Next.**
 
 ### Deliberate deviations from the original brief
 
@@ -77,8 +77,6 @@ Recorded so future sessions do not "fix" them by accident:
 - **The frame envelope parser landed in Phase 1, not Phase 3.** Phase 1 cannot
   report a message ID or count checksum errors without it. Phase 3 extends it
   with payload decoding rather than writing it from scratch.
-- **`replay` is not registered in the CLI yet.** It is Phase 5. Adding a
-  subcommand that errors out would be a stub, which rule 2 forbids.
 - **`--max-frames` / `--max-datagrams` added.** Bounds make scripted capture and
   deterministic tests possible; without them a corruption test would have to
   wait on a timeout.
@@ -149,6 +147,17 @@ Recorded so future sessions do not "fix" them by accident:
   profile is a pure function of the lap number: lap zero is exactly the
   documented constants (so tests can assert them), later laps bank and climb (so
   a live demo moves). Nothing reads the wall clock.
+- **The log stores whole frames, not decoded fields.** A record is
+  `{t_ms, msgid, name, frame-hex}`; replay feeds `frame` back through
+  `frames::parse_frame` and `messages::decode` via `link::process_datagram`. A
+  decoded-fields log would need a second state-building path that drifts the
+  first time a message changes. `msgid` and `name` are for humans, not replay.
+- **A failed log write is reported and then logging stops; receiving
+  continues.** A ground station must not stop showing telemetry because a disk
+  filled. The error goes to stderr once and the logger is dropped.
+- **The desktop app does not log.** `LiveConfig::log` is `None` there; logging
+  and replay are terminal features in Phase 5, and the dashboard needs no
+  change.
 
 ## Dependencies
 
@@ -160,19 +169,14 @@ In use (approved by the owner):
 | `tokio` | 1.54 | async UDP receive, timers, Ctrl-C | 1 |
 | `mavlink` | 0.21 | official dialect definitions and payload decoding | 2 |
 | `tauri`, `tauri-build` | 2 | desktop shell, IPC commands, event push | 4 |
-| `serde` (derive) | 1 | JSON-serialisable `SessionView` for the window | 4 |
+| `serde` (derive) | 1 | JSON-serialisable `SessionView`; JSONL record struct | 4-5 |
+| `serde_json` | 1 | JSONL logging and replay reading | 5 |
 
 Tokio features are limited to `rt-multi-thread`, `macros`, `net`, `time`,
 `signal`. `mavlink` is pinned to `default-features = false, features = ["std",
 "dialect-common"]`: the defaults add the ardupilotmega dialect and the
 TCP/serial/serde transports, none of which are used, and roughly triple the
 build time. Add nothing outside this table without asking the owner first.
-
-Planned, not yet approved:
-
-| Crate | Purpose | Phase |
-| --- | --- | --- |
-| `serde_json` | JSONL logging (serde itself is already approved) | 5 |
 
 Planned but **deliberately not used**: `@tauri-apps/cli`, `@tauri-apps/api` and
 any npm package. The frontend in `ui/` is static HTML/CSS/JS embedded by

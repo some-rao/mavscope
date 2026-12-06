@@ -6,12 +6,14 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 
 use mavscope::link::{self, LiveConfig, MockConfig};
+use mavscope::log::{self, ReplayConfig};
 use mavscope::state::LinkStats;
 
 /// MAVLink telemetry decoder and terminal ground station.
@@ -42,6 +44,18 @@ enum Command {
         /// Stop after this many datagrams, valid or not; 0 runs until Ctrl-C.
         #[arg(long, default_value_t = 0)]
         max_datagrams: u64,
+        /// Write every decoded frame to a JSONL log for later replay.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+    },
+    /// Replay a JSONL capture through the decoder at its original rate.
+    Replay {
+        /// The JSONL log written by `live --log`.
+        #[arg(value_name = "FILE")]
+        path: PathBuf,
+        /// Playback speed: 1 = original rate, 2 = twice as fast, 0 = no delay.
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
     },
     /// Emit synthetic MAVLink frames, so the decoder can run without SITL.
     Mock {
@@ -90,6 +104,7 @@ async fn run(cli: Cli) -> io::Result<()> {
             snapshot,
             max_frames,
             max_datagrams,
+            log,
         } => {
             let session = link::run_live(
                 port,
@@ -97,6 +112,7 @@ async fn run(cli: Cli) -> io::Result<()> {
                     hexdump,
                     snapshot,
                     quiet: false,
+                    log,
                     max_frames,
                     max_datagrams,
                 },
@@ -106,6 +122,23 @@ async fn run(cli: Cli) -> io::Result<()> {
             // Printing the final state unconditionally makes a bounded run such
             // as `live --max-frames 7` self-explanatory: the last thing on screen
             // is what the vehicle was saying when the capture stopped.
+            println!();
+            print!("{}", session.snapshot(SystemTime::now()));
+            print_summary(&session.link);
+            Ok(())
+        }
+        Command::Replay { path, speed } => {
+            let session = log::run_replay(
+                &path,
+                ReplayConfig {
+                    speed,
+                    quiet: false,
+                },
+            )
+            .await?;
+
+            // The same closing block as a live run: replay is only trustworthy
+            // if it ends in the same state a live capture would have.
             println!();
             print!("{}", session.snapshot(SystemTime::now()));
             print_summary(&session.link);

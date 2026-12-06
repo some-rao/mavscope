@@ -4,20 +4,23 @@ A MAVLink telemetry decoder and terminal ground station, written in Rust.
 
 MavScope receives the MAVLink v2 telemetry stream that an ArduPilot drone emits,
 decodes it, and renders the vehicle's live flight state in a desktop dashboard
-(Tauri 2.0), with a plain-text terminal snapshot for headless use. Phases 5 and
-6 will add logging, replay and alerts.
+(Tauri 2.0), with a plain-text terminal snapshot for headless use. Captures can
+be written to a JSONL log and replayed at their original rate. Phase 6 will add
+alerts.
 
 It is built to be read as well as run: the wire format is hand-parsed and
 documented byte by byte, so the protocol knowledge is visible in the code rather
 than hidden inside a library.
 
-**Status: Phase 4 of 6 (Tauri desktop dashboard).** The decoder receives MAVLink
+**Status: Phase 5 of 6 (logging and replay).** The decoder receives MAVLink
 v2 frames over UDP, validates them, decodes the seven core messages into live
 flight state, and can show that state either as a one-second text snapshot or in
 a desktop window with an artificial horizon. `HEARTBEAT` and `GPS_RAW_INT` are
 also decoded a second time, by hand, at documented byte offsets, and the two
-implementations are compared on every one of those frames. Each phase is
-delivered and reviewed separately; see `WALKTHROUGH.md` for what each phase
+implementations are compared on every one of those frames. `live --log FILE`
+writes every decoded frame to JSONL, and `replay FILE` runs the capture back
+through the same decoder at its original rate (scaled by `--speed`). Each phase
+is delivered and reviewed separately; see `WALKTHROUGH.md` for what each phase
 contains and how to explain it.
 
 **New to drones?** Read `LEARNING.md` first - it is a reading path matched to
@@ -33,8 +36,8 @@ this project, with a one-week plan and the vocabulary an interviewer will use.
 | Decode the core telemetry message set into live state | 2 | done |
 | Hand-written `HEARTBEAT` / `GPS_RAW_INT` decoders, cross-checked live | 3 | done |
 | Desktop dashboard (Tauri 2.0) with attitude indicator and link stats | 4 | done |
-| JSONL logging and timed replay | 5 | next |
-| Alerts and geofence warnings | 6 (stretch) | |
+| JSONL logging and timed replay | 5 | done |
+| Alerts and geofence warnings | 6 (stretch) | next |
 
 ---
 
@@ -218,6 +221,26 @@ session ends with the final flight state and a reconciliation:
 | `--max-datagrams` | live | stop after N datagrams (`0` = until Ctrl-C) |
 | `--frames` | mock | frames to send (`0` = until interrupted) |
 | `--rate` | mock | frames per second (`0` = unthrottled) |
+| `--log FILE` | live | write every decoded frame to a JSONL log |
+
+### Logging and replay
+
+`live --log capture.jsonl` appends one JSON object per decoded frame:
+
+```json
+{"t_ms":1762358400123,"msgid":0,"name":"HEARTBEAT","frame":"fd09000000010100000000..."}
+```
+
+`t_ms` is the wall-clock time in milliseconds since the Unix epoch, and `frame`
+is the complete MAVLink frame in hex. Replay decodes that frame with the same
+parser the live receiver uses - the log never stores decoded fields, so there is
+no second decoder that could drift:
+
+```powershell
+cargo run --release -- replay capture.jsonl
+cargo run --release -- replay capture.jsonl --speed 2   # twice as fast
+cargo run --release -- replay capture.jsonl --speed 0   # no delay
+```
 
 `--snapshot` is the mode to demo: it replaces the scrolling log with a single
 block that refreshes once per second, which is what a ground station operator
@@ -225,8 +248,6 @@ actually watches. Before the first message arrives it shows `--` rather than
 zeroes, because "no data yet" and "a reading of zero" are different facts.
 
 Ctrl-C stops the listener cleanly and prints the final state and summary.
-
-`replay` arrives in Phase 5.
 
 ---
 
@@ -314,7 +335,7 @@ mavscope/
     frames.rs      MAVLink v2 envelope parsing and CRC  (Phase 1, done)
     messages.rs    payload decoding, hand-written check   (Phase 2-3, done)
     state.rs       LinkStats and TelemetryState          (Phase 1-2, done)
-    log.rs         JSONL write and replay               (Phase 5)
+    log.rs         JSONL write and timed replay          (Phase 5, done)
   src-tauri/       Tauri 2.0 desktop app                 (Phase 4, done)
     src/main.rs    thin binary entry point
     src/lib.rs     window setup, managed receiver state
@@ -329,6 +350,7 @@ mavscope/
     main.js        bridge, rendering, attitude canvas
   tests/
     live_capture.rs   mock sender -> real receiver, over a real socket
+    log_replay.rs     live capture -> JSONL -> replay, same decoded state
     parser_vectors.rs hand-written byte fixtures for HEARTBEAT and GPS_RAW_INT
   AGENTS.md        condensed brief for future sessions
   LEARNING.md      reading path for someone new to drones

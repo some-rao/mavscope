@@ -35,6 +35,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use mavlink::dialects::common::{
@@ -46,6 +47,7 @@ use mavlink::{MavlinkVersion, Message};
 use tokio::net::UdpSocket;
 
 use crate::frames::{self, FrameError, ParsedFrame};
+use crate::log::JsonlLogger;
 use crate::messages::{self, Decoded};
 use crate::state::{Session, TelemetryState};
 
@@ -58,7 +60,9 @@ const MAX_DATAGRAM: usize = 4096;
 const SNAPSHOT_PERIOD: Duration = Duration::from_secs(1);
 
 /// Settings for the receive loop.
-#[derive(Debug, Clone, Copy, Default)]
+///
+/// Not `Copy` since Phase 5: the optional log path owns a `PathBuf`.
+#[derive(Debug, Clone, Default)]
 pub struct LiveConfig {
     /// Print a hex dump beneath each frame summary.
     pub hexdump: bool,
@@ -74,6 +78,12 @@ pub struct LiveConfig {
     /// worse than one that keeps the same information in its status bar. Errors
     /// that stop the app entirely are still reported through Tauri's commands.
     pub quiet: bool,
+    /// Write every decoded frame to this JSONL log, if set.
+    ///
+    /// The log stores whole frames, not decoded fields, so replay can feed them
+    /// back through the same decoder - see [`crate::log`]. The desktop app
+    /// leaves this `None`; logging and replay are terminal features.
+    pub log: Option<PathBuf>,
     /// Stop after this many valid frames. Zero means run until Ctrl-C.
     pub max_frames: u64,
     /// Stop after this many datagrams, valid or not. Zero means run until
@@ -126,6 +136,9 @@ where
     let socket = UdpSocket::bind(address).await?;
     if !cfg.quiet {
         println!("mavscope: listening on udp://{address}");
+        if let Some(path) = &cfg.log {
+            println!("mavscope: logging decoded frames to {}", path.display());
+        }
     }
     serve_with(socket, cfg, on_update).await
 }
@@ -155,6 +168,14 @@ where
     let mut session = Session::default();
     let mut buf = vec![0u8; MAX_DATAGRAM];
 
+    // The log file is opened here, before the first datagram, so "cannot create
+    // the log" is an immediate command failure rather than a surprise after a
+    // capture has already started.
+    let mut logger = match cfg.log.as_deref() {
+        Some(path) => Some(JsonlLogger::create(path)?),
+        None => None,
+    };
+
     // Registered once and reused. Re-creating the future inside the loop would
     // re-register the handler on every iteration.
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
@@ -183,7 +204,7 @@ where
             received = socket.recv_from(&mut buf) => {
                 let (len, _peer) = received?;
                 session.link.datagrams += 1;
-                process_datagram(&buf[..len], &cfg, &mut session);
+                process_datagram(&buf[..len], &cfg, &mut session, logger.as_mut());
 
                 // Notify only after the datagram has been fully parsed and
                 // decoded, so an observer can never see a half-updated session.
@@ -211,7 +232,18 @@ where
 ///
 /// A datagram may hold more than one frame, so this walks forward by the length
 /// each parsed frame reported.
-fn process_datagram(datagram: &[u8], cfg: &LiveConfig, session: &mut Session) {
+///
+/// `logger` is the optional JSONL sink. Only frames whose payload decoded are
+/// logged: replay exists to reproduce the decoded state, and a payload that
+/// fails here would fail identically there. Kept `pub(crate)` so
+/// [`crate::log::run_replay`] can push logged frames through this exact path
+/// instead of growing a second decoder.
+pub(crate) fn process_datagram(
+    datagram: &[u8],
+    cfg: &LiveConfig,
+    session: &mut Session,
+    mut logger: Option<&mut JsonlLogger>,
+) {
     let mut offset = 0usize;
     while offset < datagram.len() {
         let remaining = &datagram[offset..];
@@ -224,6 +256,22 @@ fn process_datagram(datagram: &[u8], cfg: &LiveConfig, session: &mut Session) {
                 // that can fail is interpreting the payload.
                 match messages::decode(frame.msgid, frame.payload, &mut session.telemetry) {
                     Ok(decoded) => {
+                        // A failed write must not kill the receiver: a ground
+                        // station that stops showing telemetry because the disk
+                        // filled is worse than one that says so and carries on.
+                        // The error is reported once and logging is dropped.
+                        let write = logger.as_deref_mut().map(|log| {
+                            log.write_frame(
+                                SystemTime::now(),
+                                frame.msgid,
+                                &remaining[..frame.frame_len],
+                            )
+                        });
+                        if let Some(Err(err)) = write {
+                            eprintln!("  ! cannot write the log: {err}");
+                            logger = None;
+                        }
+
                         if !cfg.quiet && !cfg.snapshot {
                             print_frame(&frame, ordinal, Some(decoded), &session.telemetry);
                         }
@@ -531,7 +579,7 @@ mod tests {
     fn a_valid_frame_is_counted_and_decoded() {
         let raw = frames::build_frame(1, 1, 1, 0, &[0u8; 9]).unwrap();
         let mut session = Session::default();
-        process_datagram(&raw, &quiet(), &mut session);
+        process_datagram(&raw, &quiet(), &mut session, None);
         assert_eq!(session.link.frames, 1);
         assert_eq!(session.link.accounted_for(), 1);
         // A zeroed HEARTBEAT is still a decodable HEARTBEAT: vehicle type 0,
@@ -544,7 +592,7 @@ mod tests {
         let mut raw = frames::build_frame(1, 1, 1, 0, &[0u8; 9]).unwrap();
         raw.extend_from_slice(&frames::build_frame(2, 1, 1, 30, &[0u8; 28]).unwrap());
         let mut session = Session::default();
-        process_datagram(&raw, &quiet(), &mut session);
+        process_datagram(&raw, &quiet(), &mut session, None);
         assert_eq!(session.link.frames, 2);
         assert_eq!(session.telemetry.counts.heartbeat, 1);
         assert_eq!(session.telemetry.counts.attitude, 1);
@@ -555,7 +603,7 @@ mod tests {
         let mut raw = frames::build_frame(1, 1, 1, 0, &[0u8; 9]).unwrap();
         raw[12] ^= 0xFF;
         let mut session = Session::default();
-        process_datagram(&raw, &quiet(), &mut session);
+        process_datagram(&raw, &quiet(), &mut session, None);
         assert_eq!(session.link.frames, 0);
         assert_eq!(session.link.crc_errors, 1);
         assert_eq!(session.telemetry.counts.heartbeat, 0);
@@ -564,7 +612,7 @@ mod tests {
     #[test]
     fn junk_is_counted_as_bad_magic() {
         let mut session = Session::default();
-        process_datagram(&[0xDE, 0xAD, 0xBE, 0xEF], &quiet(), &mut session);
+        process_datagram(&[0xDE, 0xAD, 0xBE, 0xEF], &quiet(), &mut session, None);
         assert_eq!(session.link.bad_magic, 1);
     }
 
@@ -574,7 +622,7 @@ mod tests {
             0xFD, 0x02, 0x00, 0x00, 0x07, 0x01, 0x01, 0x0F, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
         let mut session = Session::default();
-        process_datagram(&bytes, &quiet(), &mut session);
+        process_datagram(&bytes, &quiet(), &mut session, None);
         assert_eq!(session.link.unknown_msgid, 1);
     }
 
@@ -587,7 +635,7 @@ mod tests {
         payload[4] = 200;
         let raw = frames::build_frame(1, 1, 1, 0, &payload).unwrap();
         let mut session = Session::default();
-        process_datagram(&raw, &quiet(), &mut session);
+        process_datagram(&raw, &quiet(), &mut session, None);
 
         assert_eq!(session.link.frames, 1);
         assert_eq!(session.link.decode_errors, 1);
@@ -645,7 +693,7 @@ mod tests {
         let mut session = Session::default();
         for (msgid, payload) in mock_lap(0) {
             let raw = frames::build_frame(0, 1, 1, msgid, &payload).expect("mock payload");
-            process_datagram(&raw, &quiet(), &mut session);
+            process_datagram(&raw, &quiet(), &mut session, None);
         }
 
         assert_eq!(session.link.frames, 7);
@@ -701,7 +749,7 @@ mod tests {
             for (msgid, payload) in mock_lap(lap) {
                 let raw =
                     frames::build_frame(0, 1, 1, msgid, &payload).expect("mock payload builds");
-                process_datagram(&raw, &quiet(), &mut session);
+                process_datagram(&raw, &quiet(), &mut session, None);
             }
             assert_eq!(session.link.decode_errors, 0, "lap {lap}");
             assert_eq!(session.link.frames, 7, "lap {lap}");

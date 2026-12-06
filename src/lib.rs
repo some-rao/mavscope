@@ -9,5 +9,6 @@
 
 pub mod frames;
 pub mod link;
+pub mod log;
 pub mod messages;
 pub mod state;

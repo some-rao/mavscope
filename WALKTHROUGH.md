@@ -903,10 +903,167 @@ purely because the old task had not been scheduled yet.
 
 ---
 
+## Phase 5 - JSONL logging and timed replay
+
+### What was built and why
+
+Phase 4 gave the decoder a window. Phase 5 gives it a memory: four things
+landed.
+
+1. **`src/log.rs`** - a JSONL writer, a streaming reader, and a timed replay
+   driver. One JSON object per decoded frame, with the wall-clock time and the
+   complete frame bytes in hex.
+2. **`live --log FILE`** - the receive loop writes each decoded frame as it
+   arrives. The desktop app passes `log: None`, so the window is unchanged.
+3. **`replay FILE [--speed N]`** - reads a capture back and pushes every frame
+   through the *same* receive-loop decoder, waiting between records to
+   reproduce the original timing divided by the speed.
+4. **`tests/log_replay.rs`** - captures a real mock stream over UDP, replays the
+   file, and asserts the replayed session has identical counters and values.
+
+One new dependency: **`serde_json`** (with `serde` now a direct dependency of
+the library, though it was already in the tree through Tauri). Approved by the
+owner before it was added.
+
+### Key concepts
+
+**Log the frame, not the decoded state.** The tempting design is a log full of
+`{"roll_deg": 5.7, "mode": "LOITER"}`. The problem appears at replay: something
+must turn those fields back into `TelemetryState`, and that something is a
+second decoder with its own bugs. The moment a message gains a field, the two
+implementations drift and the replay quietly disagrees with live. So the log
+stores the original bytes and replay calls the same `frames::parse_frame` and
+`messages::decode` as the UDP loop. `msgid` and `name` are in the record only so
+a human (or `jq`) can read the log; the frame is the source of truth.
+
+**JSONL, not a JSON array.** One object per line means every line is
+independent. The writer can append without rewriting the file, a crash costs at
+most the last line, and the reader can stream a long capture without loading it
+all into memory. The cost is that the file is not one valid JSON document - you
+need `jq -s` or a line-by-line reader - which is a fair trade for a log.
+
+**Wall-clock time, not a monotonic counter.** `t_ms` is milliseconds since the
+Unix epoch, so a capture can be lined up with logs from other systems. The
+trade-off is that the wall clock can jump (NTP correction, manual change), so
+replay treats a negative gap as "no wait" rather than panicking or sleeping for
+a negative duration. Timing inside the process would have been monotonic, but
+then the log would be useless outside the process that wrote it.
+
+**Replay is the same code path, not a lookalike.** `run_replay` feeds each
+logged frame to `link::process_datagram` - the exact function the socket loop
+calls - with a one-frame datagram. That is why the integration test can assert
+equality of every per-message counter and of the hand-parser cross-check count,
+not merely "something decoded". A replay feature that shares no code with live
+is a demo; one that shares the decoder is evidence.
+
+**Timing is a delta, scaled.** The first record plays immediately. Each later
+one waits `(t[i] - t[i-1]) / speed`. `--speed 1` is the original rate, `--speed
+2` twice as fast, and `--speed 0` means no delay at all - which is what the
+tests use, because a test must never depend on wall time.
+
+**Durability beats throughput at this scale.** Every record is flushed
+immediately. A buffer that still holds the last two seconds of a flight when
+Ctrl-C arrives is a log that lied about what it captured. At telemetry rates
+the extra syscall is noise; losing the tail of a log is not.
+
+**A broken log write must not blind the operator.** If the disk fills, the
+write error is printed once and logging stops, but the receive loop keeps
+running and the dashboard keeps updating. A ground station that goes dark
+because a log file failed is worse than one with an incomplete log.
+
+**What the log does not contain.** Only frames that decoded are logged. Link
+errors - checksum failures, unknown message IDs, truncation - never reach the
+log, so a replay of a noisy capture shows cleaner link counters than the live
+session did. That is deliberate: the log is a record of decoded telemetry, not
+a byte-level packet capture. If the raw stream is ever needed, that is a
+different feature with a different file format.
+
+### How to run and demo it
+
+Terminal 1 - capture a stream:
+
+```powershell
+cargo run --release -- live --log capture.jsonl
+```
+
+Terminal 2 - the stand-in drone:
+
+```powershell
+cargo run --release -- mock --frames 70 --rate 10
+```
+
+Press Ctrl-C in terminal 1, then inspect the file:
+
+```powershell
+Get-Content capture.jsonl -TotalCount 3
+```
+
+Each line is one frame. Replay it:
+
+```powershell
+cargo run --release -- replay capture.jsonl
+cargo run --release -- replay capture.jsonl --speed 2
+cargo run --release -- replay capture.jsonl --speed 0
+```
+
+The replay prints the same per-frame lines as a live run and ends with the same
+state block and link summary. For the demo, capture a moving stream, replay it
+at `--speed 1`, and point at the fact that the attitude values move exactly as
+they did live - then replay at `--speed 0` to show that only the waiting
+changed, not the decoded result.
+
+The honest proof is the test suite:
+
+```powershell
+cargo test --workspace
+```
+
+`a_live_capture_replays_into_the_same_session` captures 21 frames over a real
+UDP socket, replays the log, and asserts that every per-message counter, the
+cross-check count and the decoded values match the live session.
+
+### Likely interview questions
+
+**1. Why log raw frames instead of decoded telemetry?**
+Because replay must be trustworthy. Decoded fields would need a second
+reconstruction path with its own bugs and its own drift as messages evolve.
+Raw frames go back through the one decoder, so a replay bug would have to be a
+decoder bug - which the live path would already show. It also means the log is
+forward-compatible: a later decoder version can extract more from the same
+capture.
+
+**2. Why JSONL rather than a binary format?**
+Readability and crash safety. A human can open the file, and each line is
+independent, so a truncated final line loses one record instead of the file.
+A binary format would be smaller and faster, but at these rates the log is not
+the bottleneck and debuggability wins. The frame itself is already compact hex.
+
+**3. How does replay reproduce the original timing?**
+It stores wall-clock milliseconds per record and sleeps the difference between
+consecutive records divided by `--speed`. The first record is immediate. A
+negative gap (clock jump or hand-edited file) becomes no wait via
+`saturating_sub`, and `--speed 0` disables waiting entirely so tests are
+deterministic.
+
+**4. What happens if a log line is corrupt?**
+There are two different failures and they are treated differently. Malformed
+JSON or invalid hex is an error naming `file:line`, because the reader cannot
+even recover bytes. A well-formed record whose frame fails the checksum is
+handled by the same `process_datagram` path as live: it is classified into the
+link counters and replay continues, so a partly damaged capture still yields
+everything that survived.
+
+**5. Why flush every line?**
+Because the most likely moment to lose data is Ctrl-C, and buffered data is
+lost exactly then. One flush per frame is cheap at telemetry rates, and the
+alternative is a log that looks complete but silently misses its tail.
+
+---
+
 ## What comes next
 
-**Phase 5 - JSONL logging and timed replay.** A new `src/log.rs` will write each
-decoded message with a wall-clock timestamp and read it back through the same
-`Session` state, with a `replay` subcommand and a `--speed Nx` option. `serde` is
-already approved and in the tree; `serde_json` still needs approval before it is
-added. The dashboard should not need to change: it already consumes `SessionView`.
+**Phase 6 (stretch) - alerts.** Low battery, GPS loss, link silence and a
+geofence radius warning, driven by the timestamps every value already carries.
+The log and replay from Phase 5 also make those alerts testable offline: replay
+a capture that ends in a battery sag and assert the alert fires at the right
+record.
